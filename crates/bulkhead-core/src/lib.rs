@@ -15,13 +15,16 @@ pub mod traits;
 pub mod usage;
 
 pub use audit::{
-    AuditEnvelope, AuditEvent, AuditEventKind, AutonomousAccountingSource, Durability,
-    FrictionSummary, HttpRequestAudit, IntegritySummary, LlmSummary, PhaseTimings,
-    SUMMARY_SCHEMA_VERSION, SessionSummary, SessionTimingSummary, TerminationReason,
-    TrafficClassSummary, TurnTransitionKind,
+    AuditEnvelope, AuditEvent, AuditEventKind, AutonomousAccountingSource, BudgetSummary,
+    DnsSummary, Durability, FrictionSummary, HttpRequestAudit, IntegritySummary, LlmSummary,
+    PhaseTimings, SUMMARY_SCHEMA_VERSION, SessionSummary, SessionTimestamps, SessionTimingSummary,
+    TerminationReason, TrafficClassSummary, TurnTransitionKind,
 };
 pub use error::{AuditError, CoreError, CredentialError, PolicyError, RuntimeError};
-pub use id::{PolicyDigests, PolicyId, PolicyIdentity, PolicyMode, RunId, SessionId, Sha256Digest};
+pub use id::{
+    PolicyDigests, PolicyId, PolicyIdentity, PolicyMode, PolicyVersion, RunId, SessionId,
+    Sha256Digest,
+};
 pub use request::{
     BudgetDimension, BudgetScope, Decision, DecisionReason, EndpointRole, ExhaustionMode,
     HttpMethod, RequestMeta, RevocationReason, SessionState, TrafficClass, TransportMode,
@@ -29,11 +32,11 @@ pub use request::{
 };
 pub use secret::{
     CredentialSlot, ExposeSecret, PLACEHOLDER_LEN, PLACEHOLDER_PREFIX, PlaceholderToken,
-    SecretString, SecretValue, Zeroize, Zeroizing,
+    SecretString, SecretValue, Zeroize, ZeroizeOnDrop, Zeroizing,
 };
 pub use traits::{
     AuditPermit, AuditSink, BoxFuture, CredentialProvider, CredentialRequest, LlmUsageExtractor,
     LlmUsageTap, PolicyEngine, ResolvedCredential, Runtime, RuntimeSpec, SandboxExit,
-    SandboxHandle,
+    SandboxHandle, TurnActivityObserver,
 };
 pub use usage::{TokenUsage, UsageExtractionStatus, UsageFormat, UsageResponseMeta};

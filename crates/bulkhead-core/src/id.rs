@@ -8,13 +8,19 @@ use crate::error::CoreError;
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Encodes a byte slice into lowercase hexadecimal without external crates.
-pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+/// Appends lowercase hexadecimal encoding of `bytes` directly into `out`
+/// without intermediate heap allocations.
+pub(crate) fn encode_lower_hex_into(bytes: &[u8], out: &mut String) {
     for &b in bytes {
         out.push(LOWER_HEX[(b >> 4) as usize] as char);
         out.push(LOWER_HEX[(b & 0x0f) as usize] as char);
     }
+}
+
+/// Encodes a byte slice into lowercase hexadecimal without external crates.
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    encode_lower_hex_into(bytes, &mut out);
     out
 }
 
@@ -22,6 +28,20 @@ pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
 /// lowercase ASCII hexadecimal characters (`0-9`, `a-f`).
 pub(crate) fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+const fn is_leap_year(year: u16) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Validated 8-character lowercase hexadecimal session identifier (`a1b2c3d4`).
@@ -98,6 +118,9 @@ impl RunId {
         if !date_ok || !time_ok || !is_lower_hex_len(&s[17..25], 8) {
             return Err(CoreError::InvalidRunId(s.to_owned()));
         }
+        let year: u16 = s[0..4]
+            .parse()
+            .map_err(|_| CoreError::InvalidRunId(s.to_owned()))?;
         let month: u8 = s[4..6]
             .parse()
             .map_err(|_| CoreError::InvalidRunId(s.to_owned()))?;
@@ -113,12 +136,8 @@ impl RunId {
         let second: u8 = s[13..15]
             .parse()
             .map_err(|_| CoreError::InvalidRunId(s.to_owned()))?;
-        if !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 60
-        {
+        let max_day = days_in_month(year, month);
+        if max_day == 0 || day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
             return Err(CoreError::InvalidRunId(s.to_owned()));
         }
         Ok(Self(s.to_owned()))
@@ -206,6 +225,51 @@ impl Serialize for PolicyId {
 }
 
 impl<'de> Deserialize<'de> for PolicyId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty printable ASCII policy version string (e.g., `"0.1.0"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PolicyVersion(String);
+
+impl PolicyVersion {
+    /// Parses and validates a policy version (`1..=64` printable non-whitespace
+    /// ASCII bytes `0x21..=0x7e`).
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, CoreError> {
+        let s = raw.as_ref();
+        let bytes = s.as_bytes();
+        let valid_len = (1..=64).contains(&bytes.len());
+        let valid_chars = bytes.iter().all(|b| (0x21..=0x7e).contains(b));
+        if valid_len && valid_chars {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(CoreError::InvalidPolicyVersion(s.to_owned()))
+        }
+    }
+
+    /// Returns the validated policy version string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PolicyVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for PolicyVersion {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyVersion {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::parse(raw).map_err(serde::de::Error::custom)
@@ -327,8 +391,8 @@ impl PolicyDigests {
 pub struct PolicyIdentity {
     /// Policy slug identifier.
     pub id: PolicyId,
-    /// Human-readable policy version string (e.g. `"0.1.0"`).
-    pub version: String,
+    /// Validated policy version string (e.g. `"0.1.0"`).
+    pub version: PolicyVersion,
     /// Active enforcement mode.
     pub mode: PolicyMode,
     /// Canonical policy and structural digests.
@@ -352,12 +416,19 @@ mod tests {
     }
 
     #[test]
-    fn run_id_round_trip_and_validation() {
+    fn run_id_round_trip_and_calendar_validation() {
         let sid = SessionId::parse("a1b2c3d4").unwrap();
         let run = RunId::new("20261227T030345Z", &sid).unwrap();
         assert_eq!(run.as_str(), "20261227T030345Z-a1b2c3d4");
         assert_eq!(run.timestamp(), "20261227T030345Z");
         assert_eq!(run.session_id(), sid);
+
+        // Leap day valid on leap year, rejected on non-leap year.
+        assert!(RunId::parse("20240229T120000Z-a1b2c3d4").is_ok());
+        assert!(RunId::parse("20250229T120000Z-a1b2c3d4").is_err());
+        assert!(RunId::parse("20260231T000000Z-a1b2c3d4").is_err());
+        assert!(RunId::parse("20260431T000000Z-a1b2c3d4").is_err());
+        assert!(RunId::parse("20260100T000000Z-a1b2c3d4").is_err());
 
         assert!(RunId::parse("20261327T030345Z-a1b2c3d4").is_err());
         assert!(RunId::parse("20261227T240345Z-a1b2c3d4").is_err());
@@ -366,14 +437,30 @@ mod tests {
     }
 
     #[test]
-    fn policy_id_and_mode_invariants() {
+    fn policy_id_version_and_mode_invariants() {
         assert_eq!(PolicyMode::default(), PolicyMode::Enforce);
+        assert_eq!(
+            serde_json::to_string(&PolicyMode::Audit).unwrap(),
+            "\"audit\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PolicyMode::Enforce).unwrap(),
+            "\"enforce\""
+        );
+
         assert!(PolicyId::parse("eng-dev-ro-scm").is_ok());
         assert!(PolicyId::parse("ab").is_ok());
         assert!(PolicyId::parse("a").is_err());
         assert!(PolicyId::parse("-bad").is_err());
         assert!(PolicyId::parse("BadUpper").is_err());
         assert!(PolicyId::parse("a".repeat(65)).is_err());
+
+        let v = PolicyVersion::parse("0.1.0-rc.1").unwrap();
+        assert_eq!(v.as_str(), "0.1.0-rc.1");
+        assert!(PolicyVersion::parse("").is_err());
+        assert!(PolicyVersion::parse("0.1.0\n").is_err());
+        assert!(PolicyVersion::parse("0.1 0").is_err());
+        assert!(serde_json::from_str::<PolicyVersion>("\"\"").is_err());
     }
 
     #[test]

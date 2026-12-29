@@ -6,8 +6,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{PolicyIdentity, RunId, SessionId, Sha256Digest};
-use crate::request::{Decision, HttpMethod, RevocationReason, TrafficClass, TransportMode};
+use crate::request::{
+    BudgetDimension, Decision, DecisionReason, EndpointRole, HttpMethod, RevocationReason,
+    TrafficClass, TransportMode,
+};
 use crate::secret::CredentialSlot;
+use crate::traits::SandboxExit;
 use crate::usage::TokenUsage;
 
 /// Canonical schema version written into `summary.json` (RFC-006 §8.1).
@@ -45,13 +49,16 @@ pub enum TerminationReason {
     Timeout,
     /// Internal Bulkhead runtime/broker failure or POSIX `126`/`127` (`125`/`126`/`127`).
     RuntimeError,
-    /// Terminated by external signal (`128 + sig`).
+    /// Terminated by external signal (`128 + sig`, clamped to `129..=255`).
     SignalTerminated,
 }
 
 impl TerminationReason {
-    /// Maps a [`TerminationReason`] and optional child exit status to Bulkhead's
-    /// deterministic CLI exit code contract (RFC-006 §8.2).
+    /// Maps a [`TerminationReason`] and optional already-encoded exit code to
+    /// Bulkhead's deterministic CLI exit code contract (RFC-006 §8.2).
+    ///
+    /// Signal exit codes are clamped to `129..=255` so invalid values (`128` or
+    /// `>= 256`) cannot truncate to `0` under POSIX `exit(code & 0xff)`.
     #[must_use]
     pub const fn exit_code(self, agent_exit_code: Option<i32>) -> i32 {
         match self {
@@ -71,9 +78,20 @@ impl TerminationReason {
                 _ => 125,
             },
             Self::SignalTerminated => match agent_exit_code {
-                Some(code) if code >= 128 => code,
+                Some(code) if code >= 129 && code <= 255 => code,
                 _ => 143,
             },
+        }
+    }
+
+    /// Maps a [`TerminationReason`] and [`SandboxExit`] directly to Bulkhead's
+    /// CLI exit code, converting raw POSIX signal numbers (`1..=127`) to
+    /// `128 + signal`.
+    #[must_use]
+    pub const fn exit_code_from_sandbox(self, exit: SandboxExit) -> i32 {
+        match (self, exit.signal) {
+            (Self::SignalTerminated, Some(sig)) if sig >= 1 && sig <= 127 => 128 + sig,
+            _ => self.exit_code(exit.exit_code),
         }
     }
 }
@@ -150,12 +168,22 @@ pub struct HttpRequestAudit {
     pub path: String,
     /// Logical traffic class.
     pub traffic_class: TrafficClass,
+    /// Semantic endpoint role (`inference`, `auxiliary`, or `tool`), enabling
+    /// offline summary reconstruction of `llm.turns` vs `auxiliary_calls`.
+    pub endpoint_role: Option<EndpointRole>,
     /// Matched route identifier, if any.
     pub route_id: Option<String>,
     /// Policy, budget, tripwire, or revocation outcome.
     pub decision: Decision,
+    /// Stream finalization classification (`upstream_completed`,
+    /// `client_disconnected_mid_stream`, `session_revoked_stream_dropped`, or
+    /// `session_revoked_after_upstream_eof` per RFC-004 §3.3).
+    pub stream_outcome: Option<DecisionReason>,
     /// HTTP status code returned to the sandboxed client.
     pub status_code: u16,
+    /// Whether the reserved call slot was refunded due to upstream `5xx`
+    /// (`charge_on_upstream_5xx = false`, RFC-006 §4.1).
+    pub upstream_5xx_refunded: bool,
     /// Logical credential slot injected (never raw secret bytes).
     pub credential_slot: Option<CredentialSlot>,
     /// Metered outbound request body bytes.
@@ -232,6 +260,10 @@ pub struct AuditEvent {
     /// Wall-clock UTC epoch milliseconds when the event was constructed.
     pub timestamp_ms: u64,
     /// Requested persistence barrier (upgraded automatically for critical events).
+    ///
+    /// [`crate::AuditSink`] writers should normalize
+    /// `event.durability = event.effective_durability()` prior to serializing so
+    /// persisted records reflect the actual durability barrier used.
     pub durability: Durability,
     /// Event-specific structured payload.
     pub kind: AuditEventKind,
@@ -262,16 +294,42 @@ impl AuditEvent {
 }
 
 /// Hash-chained line envelope written to `audit.jsonl` (RFC-004 §6.1).
+///
+/// Parameterized over `P` (defaulting to [`AuditEvent`]) so verifiers in
+/// `bulkhead-watch` can deserialize `AuditEnvelope<Box<serde_json::value::RawValue>>`
+/// and hash the exact persisted payload JSON bytes without re-serializing.
+///
+/// Canonical hash preimage:
+/// `SHA-256("{seq}:{prev_hash}:{raw_payload_json_bytes}")`
+/// (authenticating monotonic `seq`, previous chain hash, and payload bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditEnvelope {
+pub struct AuditEnvelope<P = AuditEvent> {
     /// 1-based monotonic sequence number assigned by the serialized writer.
     pub seq: u64,
     /// Previous entry's `entry_hash` (`Sha256Digest::genesis()` for `seq == 1`).
     pub prev_hash: Sha256Digest,
-    /// `SHA-256(prev_hash + ":" + raw_payload_json_bytes)`.
+    /// `SHA-256("{seq}:{prev_hash}:{raw_payload_json_bytes}")`.
     pub entry_hash: Sha256Digest,
-    /// Structured audit event payload.
-    pub payload: AuditEvent,
+    /// Structured audit event payload (or raw JSON slice during verification).
+    pub payload: P,
+}
+
+impl AuditEnvelope<AuditEvent> {
+    /// Formats the canonical hash-preimage prefix `"{seq}:{prev_hash}:"` shared
+    /// by audit writers and chain verifiers.
+    #[must_use]
+    pub fn hash_preimage_prefix(seq: u64, prev_hash: &Sha256Digest) -> String {
+        format!("{seq}:{prev_hash}:")
+    }
+}
+
+/// Wall-clock session start and finish timestamps (RFC-006 §8.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTimestamps {
+    /// Session start UTC epoch milliseconds.
+    pub started_at_ms: u64,
+    /// Session finish UTC epoch milliseconds.
+    pub finished_at_ms: u64,
 }
 
 /// Disjoint time-accounting breakdown for a completed session (RFC-006 §6.1).
@@ -300,6 +358,10 @@ pub struct SessionTimingSummary {
 }
 
 /// Aggregate LLM token and turn telemetry for a session (RFC-006 §8.1).
+///
+/// `total_tokens` is computed via [`LlmSummary::total_tokens`] rather than
+/// stored redundantly in JSON so serialized summaries cannot contain
+/// contradictory totals.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmSummary {
     /// Cumulative canonical input tokens (inclusive of cache subsets).
@@ -351,7 +413,8 @@ pub struct TrafficClassSummary {
     pub bytes_ingress: u64,
 }
 
-/// Permission-friction and SDK retry amplification indicators (RFC-004 §4.3).
+/// Permission-friction, safety-floor, and SDK retry amplification indicators
+/// (RFC-004 §4.3, RFC-006 §7.3/§8.1).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrictionSummary {
     /// Sequence number of the first policy denial or soft budget rejection.
@@ -364,6 +427,44 @@ pub struct FrictionSummary {
     pub post_denial_tokens: u64,
     /// Count of rejected requests repeating a recently rejected `(method, path)`.
     pub retry_amplification_count: u64,
+    /// Hard safety-floor hits (active even in `mode = "audit"`).
+    pub safety_floor_hits: u64,
+    /// Hit counts per rule identifier for denial/shadow diagnostics.
+    pub top_rules: BTreeMap<String, u64>,
+}
+
+impl FrictionSummary {
+    /// Computes `raw_requests / max(admitted_calls, 1)` (RFC-004 §4.3).
+    #[must_use]
+    pub fn attempt_to_admitted_ratio(raw_requests: u64, admitted_calls: u64) -> f64 {
+        raw_requests as f64 / admitted_calls.max(1) as f64
+    }
+}
+
+/// Budget state and breach summary embedded in `summary.json` (RFC-006 §8.1).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSummary {
+    /// Configured budget caps keyed by `"<scope>.<dimension>"`.
+    pub configured: BTreeMap<String, u64>,
+    /// Remaining budget headroom at session end keyed by `"<scope>.<dimension>"`.
+    pub remaining: BTreeMap<String, u64>,
+    /// Bounded in-flight token overshoot under `token_enforcement = "next_request"`.
+    pub token_overshoot: u64,
+    /// Budget dimensions breached in `enforce` mode.
+    pub breached_dimensions: Vec<BudgetDimension>,
+    /// Budget dimensions that would have breached in `audit` mode.
+    pub would_breach_dimensions: Vec<BudgetDimension>,
+}
+
+/// DNS gate activity summary embedded in `summary.json` (RFC-006 §8.1).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsSummary {
+    /// Allowed DNS queries observed by the DNS gate.
+    pub queries_allowed: u64,
+    /// Denied DNS queries observed by the DNS gate.
+    pub queries_denied: u64,
+    /// Distinct denied FQDNs (bounded and sorted).
+    pub denied_fqdns: Vec<String>,
 }
 
 /// Audit-chain verification metadata embedded in `summary.json`.
@@ -400,6 +501,8 @@ pub struct SessionSummary {
     pub experiment_arm: Option<String>,
     /// Deterministic user-supplied session tags (`--session-tag k=v`).
     pub tags: BTreeMap<String, String>,
+    /// Wall-clock session start and finish timestamps.
+    pub timestamps: SessionTimestamps,
     /// Terminal outcome.
     pub termination_reason: TerminationReason,
     /// Deterministic CLI exit code.
@@ -410,8 +513,12 @@ pub struct SessionSummary {
     pub llm: LlmSummary,
     /// Per-class request and byte metrics (sorted deterministically).
     pub traffic_classes: BTreeMap<TrafficClass, TrafficClassSummary>,
-    /// Post-denial adaptation and retry-amplification telemetry.
+    /// Post-denial adaptation, safety-floor, and retry-amplification telemetry.
     pub friction: FrictionSummary,
+    /// Configured/remaining budgets and breach dimensions.
+    pub budgets: BudgetSummary,
+    /// DNS gate query statistics.
+    pub dns: DnsSummary,
     /// Audit integrity status.
     pub integrity: IntegritySummary,
 }
@@ -419,10 +526,8 @@ pub struct SessionSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::{PolicyDigests, PolicyId, PolicyMode};
-    use crate::request::{
-        BudgetDimension, BudgetScope, DecisionReason, ExhaustionMode, TripwireKind,
-    };
+    use crate::id::{PolicyDigests, PolicyId, PolicyMode, PolicyVersion};
+    use crate::request::{BudgetScope, ExhaustionMode, TripwireKind};
     use crate::usage::UsageExtractionStatus;
 
     fn sample_event(durability: Durability, kind: AuditEventKind) -> AuditEvent {
@@ -444,9 +549,12 @@ mod tests {
             host: "api.anthropic.com".to_owned(),
             path: "/v1/messages".to_owned(),
             traffic_class: TrafficClass::Llm,
+            endpoint_role: Some(EndpointRole::Inference),
             route_id: Some("anthropic-inference".to_owned()),
             decision,
+            stream_outcome: Some(DecisionReason::UpstreamCompleted),
             status_code: 200,
+            upstream_5xx_refunded: false,
             credential_slot: Some(CredentialSlot::parse("anthropic").unwrap()),
             bytes_egress: 512,
             bytes_ingress: 2048,
@@ -538,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn termination_reason_exit_codes_match_rfc006() {
+    fn termination_reason_exit_codes_match_rfc006_and_posix_bounds() {
         assert_eq!(TerminationReason::Completed.exit_code(Some(0)), 0);
         assert_eq!(TerminationReason::AgentError.exit_code(Some(42)), 42);
         assert_eq!(TerminationReason::AgentError.exit_code(Some(125)), 1);
@@ -554,6 +662,64 @@ mod tests {
             TerminationReason::SignalTerminated.exit_code(Some(130)),
             130
         );
+        // Guard against invalid POSIX signal codes (128 or >= 256 wrapping to 0).
+        assert_eq!(
+            TerminationReason::SignalTerminated.exit_code(Some(128)),
+            143
+        );
+        assert_eq!(
+            TerminationReason::SignalTerminated.exit_code(Some(256)),
+            143
+        );
+        assert_eq!(
+            TerminationReason::SignalTerminated.exit_code_from_sandbox(SandboxExit {
+                exit_code: None,
+                signal: Some(9),
+            }),
+            137
+        );
+        assert_eq!(
+            TerminationReason::SignalTerminated.exit_code_from_sandbox(SandboxExit {
+                exit_code: None,
+                signal: Some(128),
+            }),
+            143
+        );
+    }
+
+    #[test]
+    fn audit_envelope_generic_raw_value_and_http_request_round_trip() {
+        let genesis = Sha256Digest::genesis();
+        assert_eq!(
+            AuditEnvelope::hash_preimage_prefix(1, &genesis),
+            format!("1:{}:", Sha256Digest::GENESIS_PREV_HASH)
+        );
+
+        let http_env = AuditEnvelope {
+            seq: 2,
+            prev_hash: Sha256Digest::from_bytes([0xaa; 32]),
+            entry_hash: Sha256Digest::from_bytes([0xbb; 32]),
+            payload: sample_event(
+                Durability::PageCache,
+                sample_http(Decision::Allow {
+                    rule_id: "anthropic-inference".to_owned(),
+                    traffic_class: TrafficClass::Llm,
+                }),
+            ),
+        };
+        let raw_json = serde_json::to_string(&http_env).unwrap();
+
+        // Typed round-trip.
+        let typed_back: AuditEnvelope<AuditEvent> = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(typed_back, http_env);
+
+        // Zero-copy RawValue deserialization for tamper-evident chain verification.
+        let raw_env: AuditEnvelope<Box<serde_json::value::RawValue>> =
+            serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(raw_env.seq, 2);
+        assert_eq!(raw_env.prev_hash, http_env.prev_hash);
+        assert!(raw_env.payload.get().contains("\"http_request\""));
+        assert!(raw_env.payload.get().contains("\"upstream_completed\""));
     }
 
     #[test]
@@ -562,7 +728,7 @@ mod tests {
         let run = RunId::new("20261227T030345Z", &sid).unwrap();
         let policy = PolicyIdentity {
             id: PolicyId::parse("eng-dev-ro-scm").unwrap(),
-            version: "0.1.0".to_owned(),
+            version: PolicyVersion::parse("0.1.0").unwrap(),
             mode: PolicyMode::Audit,
             digests: PolicyDigests {
                 policy_digest: Sha256Digest::from_bytes([0x11; 32]),
@@ -608,6 +774,10 @@ mod tests {
             experiment_id: None,
             experiment_arm: None,
             tags: BTreeMap::new(),
+            timestamps: SessionTimestamps {
+                started_at_ms: 1_798_340_625_000,
+                finished_at_ms: 1_798_340_877_000,
+            },
             termination_reason: TerminationReason::Completed,
             exit_code: 0,
             timing: SessionTimingSummary {
@@ -634,6 +804,8 @@ mod tests {
             },
             traffic_classes: traffic,
             friction: FrictionSummary::default(),
+            budgets: BudgetSummary::default(),
+            dns: DnsSummary::default(),
             integrity: IntegritySummary {
                 audit_events: 23,
                 chain_verified: true,
@@ -645,6 +817,8 @@ mod tests {
         let sum_back: SessionSummary = serde_json::from_str(&sum_json).unwrap();
         assert_eq!(sum_back, summary);
         assert_eq!(sum_back.llm.total_tokens(), 179_650);
+        assert!((FrictionSummary::attempt_to_admitted_ratio(15, 3) - 5.0).abs() < f64::EPSILON);
+        assert!((FrictionSummary::attempt_to_admitted_ratio(2, 0) - 2.0).abs() < f64::EPSILON);
 
         let admitted = PhaseTimings {
             t_recv_us: 100,

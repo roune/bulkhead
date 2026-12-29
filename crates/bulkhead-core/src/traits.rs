@@ -8,9 +8,11 @@
 //! and `Arc<dyn AuditSink>`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +27,20 @@ use crate::usage::{TokenUsage, UsageFormat, UsageResponseMeta};
 /// without pulling an async runtime into `bulkhead-core`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Callback seam allowing interactive PTY runtimes to notify `bulkhead-watch`'s
+/// `TurnActivity` state machine of human submit events (Enter outside bracketed
+/// paste, RFC-006 §6.2) without coupling `bulkhead-runtime` to `bulkhead-watch`.
+pub trait TurnActivityObserver: Send + Sync {
+    /// Called when a human submit event is observed on the proxied PTY input.
+    fn on_human_submit(&self);
+}
+
 /// Pure-data specification passed to [`Runtime::spawn`].
 ///
-/// Must never contain real host credentials—only placeholder tokens and
-/// scrubbed allowlisted environment variables.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Separates non-secret allowlisted environment variables (`env`) from secret
+/// sandbox environment values (`secret_env`, such as session placeholders and
+/// loopback `Proxy-Authorization` URIs) so `Debug` always redacts secret values
+/// and `RuntimeSpec` intentionally does not implement `Serialize`.
 pub struct RuntimeSpec {
     /// Session short ID.
     pub session_id: SessionId,
@@ -48,14 +59,41 @@ pub struct RuntimeSpec {
     /// Host audit state directory that must remain strictly unreachable inside
     /// the sandbox.
     pub audit_state_dir: PathBuf,
-    /// Scrubbed environment variables injected into the sandbox (sorted
-    /// deterministically).
+    /// Non-secret scrubbed environment variables injected into the sandbox
+    /// (e.g., `TERM`, `LANG`, `SSL_CERT_FILE`, `NODE_USE_ENV_PROXY`).
     pub env: BTreeMap<String, String>,
+    /// Zeroizing secret environment variables injected into the sandbox
+    /// (e.g., session `bk_ph_v1_*` placeholders and loopback `HTTPS_PROXY`
+    /// Basic auth). Never contains real upstream host credentials.
+    pub secret_env: BTreeMap<String, SecretValue>,
     /// Loopback TCP port of the trusted Bulkhead boundary proxy.
     pub proxy_port: u16,
     /// Whether to attach an interactive PTY proxy (`true`) or non-TTY stdio
     /// pipes (`false`).
     pub interactive: bool,
+    /// Optional observer notified on interactive PTY human-submit events.
+    pub activity_observer: Option<Arc<dyn TurnActivityObserver>>,
+}
+
+impl fmt::Debug for RuntimeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
+        f.debug_struct("RuntimeSpec")
+            .field("session_id", &self.session_id)
+            .field("run_id", &self.run_id)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("workspace_dir", &self.workspace_dir)
+            .field("extra_reads", &self.extra_reads)
+            .field("extra_writes", &self.extra_writes)
+            .field("audit_state_dir", &self.audit_state_dir)
+            .field("env", &self.env)
+            .field("secret_env_keys", &redacted_keys)
+            .field("proxy_port", &self.proxy_port)
+            .field("interactive", &self.interactive)
+            .field("has_activity_observer", &self.activity_observer.is_some())
+            .finish()
+    }
 }
 
 /// Exit outcome reported by [`SandboxHandle::wait`].
@@ -63,7 +101,7 @@ pub struct RuntimeSpec {
 pub struct SandboxExit {
     /// Process exit code if terminated normally.
     pub exit_code: Option<i32>,
-    /// POSIX signal number if terminated by a signal.
+    /// Raw POSIX signal number if terminated by a signal (e.g., `9` for `SIGKILL`).
     pub signal: Option<i32>,
 }
 
@@ -98,6 +136,10 @@ pub trait Runtime: Send + Sync {
 pub struct CredentialRequest {
     /// Logical credential slot name.
     pub slot: CredentialSlot,
+    /// Declarative credential source URI from policy (e.g.,
+    /// `"env://ANTHROPIC_API_KEY"`, `"keychain://bulkhead/github-ro"`).
+    /// Policies never accept raw literal secrets here.
+    pub source_uri: String,
     /// Active session identifier (used for lease binding and audit attribution).
     pub session_id: SessionId,
 }
@@ -123,10 +165,10 @@ pub trait CredentialProvider: Send + Sync {
     fn scheme(&self) -> &'static str;
 
     /// Resolves a logical credential slot for an active session.
-    fn resolve<'a>(
-        &'a self,
-        req: &'a CredentialRequest,
-    ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialError>>;
+    fn resolve(
+        &self,
+        req: CredentialRequest,
+    ) -> BoxFuture<'_, Result<ResolvedCredential, CredentialError>>;
 
     /// Revokes any dynamic upstream leases associated with `session_id`.
     ///
@@ -142,7 +184,11 @@ pub trait PolicyEngine: Send + Sync {
     /// Returns the loaded policy's canonical identity and digests.
     fn identity(&self) -> &PolicyIdentity;
 
-    /// Returns the active enforcement mode (`audit` or `enforce`).
+    /// Returns the policy's configured enforcement mode (`audit` or `enforce`).
+    ///
+    /// During evaluation, [`SessionState::mode`] takes precedence so CLI
+    /// `--mode` overrides apply consistently without mutating the compiled
+    /// policy.
     fn mode(&self) -> PolicyMode {
         self.identity().mode
     }
@@ -176,10 +222,21 @@ pub trait LlmUsageTap: Send {
 }
 
 /// Pre-reserved audit queue slot guaranteeing infallible, non-blocking commit
-/// inside `Drop` / `PinnedDrop` (RFC-004 §6.2).
+/// inside `Drop` / `PinnedDrop` and deadlock-free synchronous/barrier commit
+/// when reusing Stage 2 permits (RFC-004 §2, §6.2).
 pub trait AuditPermit: Send {
-    /// Commits an event into the reserved slot without awaiting or failing.
+    /// Commits an event into the reserved slot without awaiting or failing
+    /// (safe inside `Drop` / `PinnedDrop`).
     fn commit(self: Box<Self>, event: AuditEvent);
+
+    /// Consumes this already-reserved slot, submits `event`, and awaits writer
+    /// completion (honoring [`AuditEvent::effective_durability`]), returning
+    /// the assigned monotonic `seq` / `event_id` without acquiring a second
+    /// channel slot.
+    fn commit_and_wait(
+        self: Box<Self>,
+        event: AuditEvent,
+    ) -> BoxFuture<'static, Result<u64, AuditError>>;
 }
 
 /// Out-of-band, fail-closed tamper-evident audit sink (`JsonlAuditSink`, OTel,
@@ -193,8 +250,9 @@ pub trait AuditSink: Send + Sync {
     /// [`AuditError::BufferSaturated`].
     fn reserve(&self) -> Result<Box<dyn AuditPermit>, AuditError>;
 
-    /// Submits an event (typically [`crate::Durability::DiskBarrier`]) and
-    /// awaits persistence, returning the assigned monotonic `seq` / `event_id`.
+    /// Submits an event (e.g., genesis or shutdown lifecycle records outside
+    /// the HTTP request pipeline) and awaits persistence, returning the
+    /// assigned monotonic `seq` / `event_id`.
     fn record_and_wait(&self, event: AuditEvent) -> BoxFuture<'_, Result<u64, AuditError>>;
 
     /// Flushes and fsyncs all pending audit entries during graceful shutdown.
@@ -209,8 +267,9 @@ mod tests {
 
     use super::*;
     use crate::audit::{AuditEventKind, Durability};
-    use crate::id::{PolicyDigests, PolicyId, Sha256Digest};
+    use crate::id::{PolicyDigests, PolicyId, PolicyVersion, Sha256Digest};
     use crate::request::{HttpMethod, TrafficClass, TransportMode};
+    use crate::secret::PlaceholderToken;
     use crate::usage::UsageExtractionStatus;
 
     /// Minimal zero-dependency executor for polling immediately-ready futures
@@ -222,6 +281,16 @@ mod tests {
         match pinned.poll(&mut cx) {
             Poll::Ready(val) => val,
             Poll::Pending => panic!("mock future unexpectedly returned Poll::Pending"),
+        }
+    }
+
+    struct MockObserver {
+        submits: AtomicU64,
+    }
+
+    impl TurnActivityObserver for MockObserver {
+        fn on_human_submit(&self) {
+            self.submits.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -272,9 +341,12 @@ mod tests {
 
         fn spawn(
             &self,
-            _spec: RuntimeSpec,
+            spec: RuntimeSpec,
         ) -> BoxFuture<'_, Result<Box<dyn SandboxHandle>, RuntimeError>> {
             let killed = Arc::clone(&self.killed);
+            if let Some(obs) = spec.activity_observer {
+                obs.on_human_submit();
+            }
             Box::pin(async move { Ok(Box::new(MockHandle { killed }) as Box<dyn SandboxHandle>) })
         }
     }
@@ -283,16 +355,19 @@ mod tests {
 
     impl CredentialProvider for MockCredProvider {
         fn scheme(&self) -> &'static str {
-            "mock"
+            "env"
         }
 
-        fn resolve<'a>(
-            &'a self,
-            req: &'a CredentialRequest,
-        ) -> BoxFuture<'a, Result<ResolvedCredential, CredentialError>> {
+        fn resolve(
+            &self,
+            req: CredentialRequest,
+        ) -> BoxFuture<'_, Result<ResolvedCredential, CredentialError>> {
             Box::pin(async move {
+                if !req.source_uri.starts_with("env://") {
+                    return Err(CredentialError::UnsupportedScheme(req.source_uri));
+                }
                 Ok(ResolvedCredential {
-                    slot: req.slot.clone(),
+                    slot: req.slot,
                     secret: SecretValue::new("real-provider-secret-do-not-log"),
                     expires_at_ms: Some(1_800_000_000_000),
                 })
@@ -367,18 +442,31 @@ mod tests {
     }
 
     struct MockPermit {
+        next_seq: Arc<AtomicU64>,
         events: Arc<Mutex<Vec<AuditEvent>>>,
     }
 
     impl AuditPermit for MockPermit {
         fn commit(self: Box<Self>, event: AuditEvent) {
+            self.next_seq.fetch_add(1, Ordering::AcqRel);
             self.events.lock().unwrap().push(event);
+        }
+
+        fn commit_and_wait(
+            self: Box<Self>,
+            event: AuditEvent,
+        ) -> BoxFuture<'static, Result<u64, AuditError>> {
+            Box::pin(async move {
+                let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.events.lock().unwrap().push(event);
+                Ok(seq)
+            })
         }
     }
 
     struct MockAuditSink {
         healthy: AtomicBool,
-        next_seq: AtomicU64,
+        next_seq: Arc<AtomicU64>,
         events: Arc<Mutex<Vec<AuditEvent>>>,
     }
 
@@ -392,6 +480,7 @@ mod tests {
                 return Err(AuditError::SinkFaulted("simulated EIO".to_owned()));
             }
             Ok(Box::new(MockPermit {
+                next_seq: Arc::clone(&self.next_seq),
                 events: Arc::clone(&self.events),
             }))
         }
@@ -413,11 +502,51 @@ mod tests {
     }
 
     #[test]
+    fn runtime_spec_redacts_secret_env_in_debug() {
+        let sid = SessionId::parse("cafebabe").unwrap();
+        let run = RunId::new("20261229T220000Z", &sid).unwrap();
+        let ph = PlaceholderToken::from_entropy(&sid, [0x42; 16]);
+        let ph_raw = ph.expose().to_owned();
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert("ANTHROPIC_API_KEY".to_owned(), ph.into_secret_value());
+        secret_env.insert(
+            "HTTPS_PROXY".to_owned(),
+            SecretValue::new("http://bulkhead:secret-proxy-pass@127.0.0.1:8443"),
+        );
+
+        let spec = RuntimeSpec {
+            session_id: sid,
+            run_id: run,
+            program: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            workspace_dir: PathBuf::from("/workspace"),
+            extra_reads: Vec::new(),
+            extra_writes: Vec::new(),
+            audit_state_dir: PathBuf::from("/state/bulkhead"),
+            env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+            secret_env,
+            proxy_port: 8443,
+            interactive: false,
+            activity_observer: None,
+        };
+
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("ANTHROPIC_API_KEY"));
+        assert!(dbg.contains("HTTPS_PROXY"));
+        assert!(!dbg.contains(&ph_raw));
+        assert!(!dbg.contains("secret-proxy-pass"));
+    }
+
+    #[test]
     fn all_five_traits_are_dyn_compatible_and_operable() {
         let sid = SessionId::parse("cafebabe").unwrap();
         let run = RunId::new("20261229T220000Z", &sid).unwrap();
 
-        // 1. Runtime
+        // 1. Runtime (+ TurnActivityObserver)
+        let observer = Arc::new(MockObserver {
+            submits: AtomicU64::new(0),
+        });
         let runtime: Box<dyn Runtime> = Box::new(MockRuntime {
             killed: Arc::new(AtomicBool::new(false)),
         });
@@ -432,10 +561,13 @@ mod tests {
             extra_writes: Vec::new(),
             audit_state_dir: PathBuf::from("/state/bulkhead"),
             env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
             proxy_port: 8443,
-            interactive: false,
+            interactive: true,
+            activity_observer: Some(Arc::clone(&observer) as Arc<dyn TurnActivityObserver>),
         };
         let handle = block_on_ready(runtime.spawn(spec)).unwrap();
+        assert_eq!(observer.submits.load(Ordering::Acquire), 1);
         assert_eq!(handle.pid(), Some(4242));
         block_on_ready(handle.kill()).unwrap();
         assert_eq!(
@@ -446,14 +578,15 @@ mod tests {
             }
         );
 
-        // 2. CredentialProvider (verifying ResolvedCredential Debug redaction)
+        // 2. CredentialProvider (with source_uri + Debug redaction)
         let creds: Box<dyn CredentialProvider> = Box::new(MockCredProvider);
-        assert_eq!(creds.scheme(), "mock");
+        assert_eq!(creds.scheme(), "env");
         let cred_req = CredentialRequest {
             slot: CredentialSlot::parse("anthropic").unwrap(),
+            source_uri: "env://ANTHROPIC_API_KEY".to_owned(),
             session_id: sid.clone(),
         };
-        let resolved = block_on_ready(creds.resolve(&cred_req)).unwrap();
+        let resolved = block_on_ready(creds.resolve(cred_req)).unwrap();
         let dbg = format!("{resolved:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("real-provider-secret-do-not-log"));
@@ -463,7 +596,7 @@ mod tests {
         let policy: Box<dyn PolicyEngine> = Box::new(MockPolicy {
             identity: PolicyIdentity {
                 id: PolicyId::parse("eng-dev-ro-scm").unwrap(),
-                version: "0.1.0".to_owned(),
+                version: PolicyVersion::parse("0.1.0").unwrap(),
                 mode: PolicyMode::Enforce,
                 digests: PolicyDigests {
                     policy_digest: Sha256Digest::from_bytes([1; 32]),
@@ -520,10 +653,10 @@ mod tests {
         assert_eq!(usage.output_tokens, 10);
         assert_eq!(usage.status, UsageExtractionStatus::Ok);
 
-        // 5. AuditSink
+        // 5. AuditSink (commit, commit_and_wait, record_and_wait, fail-closed)
         let sink: Box<dyn AuditSink> = Box::new(MockAuditSink {
             healthy: AtomicBool::new(true),
-            next_seq: AtomicU64::new(0),
+            next_seq: Arc::new(AtomicU64::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
         });
         assert!(sink.is_healthy());
@@ -538,15 +671,18 @@ mod tests {
                 rule_id: Some("dns-allow".to_owned()),
             },
         };
-        let permit = sink.reserve().unwrap();
-        permit.commit(event.clone());
-        let seq = block_on_ready(sink.record_and_wait(event)).unwrap();
-        assert_eq!(seq, 1);
+        let permit1 = sink.reserve().unwrap();
+        permit1.commit(event.clone());
+        let permit2 = sink.reserve().unwrap();
+        let seq2 = block_on_ready(permit2.commit_and_wait(event.clone())).unwrap();
+        assert_eq!(seq2, 2);
+        let seq3 = block_on_ready(sink.record_and_wait(event)).unwrap();
+        assert_eq!(seq3, 3);
         block_on_ready(sink.flush()).unwrap();
 
         let faulted_sink: Box<dyn AuditSink> = Box::new(MockAuditSink {
             healthy: AtomicBool::new(false),
-            next_seq: AtomicU64::new(0),
+            next_seq: Arc::new(AtomicU64::new(0)),
             events: Arc::new(Mutex::new(Vec::new())),
         });
         assert!(!faulted_sink.is_healthy());
