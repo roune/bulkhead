@@ -1,0 +1,21 @@
+[package]
+name = "bulkhead-core"
+description = "Zero-I/O domain types, secret wrappers, and extension traits for Bulkhead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+secrecy.workspace = true
+serde.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

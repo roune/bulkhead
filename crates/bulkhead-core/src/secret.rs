@@ -1,0 +1,321 @@
+//! Zeroizing secret and placeholder wrappers that prevent accidental leakage.
+//!
+//! Real credentials and session placeholders are wrapped over
+//! [`secrecy::SecretString`] (which zeroizes memory on drop), redact in both
+//! `Debug` and `Display`, omit `Serialize` so they cannot enter audit logs or
+//! summaries, and compare using constant-time equality via `subtle`.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use subtle::ConstantTimeEq;
+
+pub use secrecy::{ExposeSecret, SecretString};
+pub use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::CoreError;
+use crate::id::{SessionId, encode_lower_hex, is_lower_hex_len};
+
+/// Canonical prefix for Bulkhead v1 session placeholder tokens (RFC-004 §5).
+pub const PLACEHOLDER_PREFIX: &str = "bk_ph_v1_";
+
+/// Total byte length of a valid `bk_ph_v1_<8-hex>_<32-hex>` placeholder token.
+pub const PLACEHOLDER_LEN: usize = PLACEHOLDER_PREFIX.len() + 8 + 1 + 32;
+
+/// Validated logical credential slot name (e.g., `"anthropic"`, `"github"`).
+///
+/// Safe to log and serialize in audit records—identifies *which* credential
+/// slot was used without ever exposing secret material.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CredentialSlot(String);
+
+impl CredentialSlot {
+    /// Parses and validates a logical credential slot name (`[a-z0-9][a-z0-9_-]{0,63}`).
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, CoreError> {
+        let s = raw.as_ref();
+        let bytes = s.as_bytes();
+        let valid_len = (1..=64).contains(&bytes.len());
+        let valid_first = bytes
+            .first()
+            .is_some_and(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'));
+        let valid_rest = bytes
+            .iter()
+            .skip(1)
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        if valid_len && valid_first && valid_rest {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(CoreError::InvalidCredentialSlot(s.to_owned()))
+        }
+    }
+
+    /// Returns the logical credential slot name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CredentialSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for CredentialSlot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CredentialSlot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Zeroizing wrapper for a real upstream credential value.
+///
+/// Intentionally does **not** implement `Serialize`, `Deserialize`, or
+/// `PartialEq`: callers must use [`SecretValue::ct_eq`] for comparisons and
+/// [`SecretValue::expose`] only at the final outbound header-injection site.
+pub struct SecretValue {
+    inner: SecretString,
+}
+
+impl SecretValue {
+    /// Wraps a raw secret string in zeroizing storage.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self {
+            inner: SecretString::from(raw.into()),
+        }
+    }
+
+    /// Wraps an existing [`secrecy::SecretString`].
+    #[must_use]
+    pub fn from_secret_string(inner: SecretString) -> Self {
+        Self { inner }
+    }
+
+    /// Narrow auditable accessor for the underlying secret bytes.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.inner.expose_secret()
+    }
+
+    /// Constant-time comparison against a candidate string.
+    #[must_use]
+    pub fn ct_eq(&self, candidate: &str) -> bool {
+        bool::from(self.expose().as_bytes().ct_eq(candidate.as_bytes()))
+    }
+
+    /// Returns the secret length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.expose().len()
+    }
+
+    /// Returns `true` if the secret is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.expose().is_empty()
+    }
+}
+
+impl From<SecretString> for SecretValue {
+    fn from(value: SecretString) -> Self {
+        Self::from_secret_string(value)
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Zeroizing wrapper for a session-scoped placeholder token injected into the
+/// untrusted sandbox environment.
+///
+/// Format invariant (RFC-004 §5):
+/// `bk_ph_v1_<8-hex-session-id>_<32-hex-csprng>` (128 bits of entropy).
+///
+/// Intentionally does **not** implement `Serialize`, `Deserialize`, or
+/// `PartialEq`.
+pub struct PlaceholderToken {
+    session_id: SessionId,
+    inner: SecretString,
+}
+
+impl PlaceholderToken {
+    /// Mints a valid placeholder token from a [`SessionId`] and 128 bits of
+    /// caller-supplied CSPRNG entropy.
+    #[must_use]
+    pub fn from_entropy(session_id: &SessionId, entropy: [u8; 16]) -> Self {
+        let mut buf = String::with_capacity(PLACEHOLDER_LEN);
+        buf.push_str(PLACEHOLDER_PREFIX);
+        buf.push_str(session_id.as_str());
+        buf.push('_');
+        buf.push_str(&encode_lower_hex(&entropy));
+        Self {
+            session_id: session_id.clone(),
+            inner: SecretString::from(buf),
+        }
+    }
+
+    /// Validates an existing placeholder string, zeroizing the input buffer if
+    /// validation fails.
+    pub fn parse(mut raw: String) -> Result<Self, CoreError> {
+        let validation = validate_placeholder_str(&raw);
+        match validation {
+            Ok(session_id) => Ok(Self {
+                session_id,
+                inner: SecretString::from(raw),
+            }),
+            Err(reason) => {
+                raw.zeroize();
+                Err(CoreError::InvalidPlaceholderFormat(reason))
+            }
+        }
+    }
+
+    /// Returns the [`SessionId`] bound to this placeholder.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Narrow auditable accessor for injecting the placeholder into the sandbox
+    /// environment or building the exfiltration canary matcher.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.inner.expose_secret()
+    }
+
+    /// Constant-time comparison against an inbound request header value.
+    #[must_use]
+    pub fn ct_eq(&self, candidate: &str) -> bool {
+        bool::from(self.expose().as_bytes().ct_eq(candidate.as_bytes()))
+    }
+}
+
+fn validate_placeholder_str(s: &str) -> Result<SessionId, &'static str> {
+    if s.len() != PLACEHOLDER_LEN {
+        return Err("expected exact length 50 (bk_ph_v1_<8-hex>_<32-hex>)");
+    }
+    let Some(rest) = s.strip_prefix(PLACEHOLDER_PREFIX) else {
+        return Err("missing bk_ph_v1_ prefix");
+    };
+    let Some((session_part, random_part)) = rest.split_once('_') else {
+        return Err("missing session/entropy separator");
+    };
+    if !is_lower_hex_len(session_part, 8) {
+        return Err("session segment must be 8 lowercase hex chars");
+    }
+    if !is_lower_hex_len(random_part, 32) {
+        return Err("entropy segment must be 32 lowercase hex chars");
+    }
+    SessionId::parse(session_part).map_err(|_| "invalid session id segment")
+}
+
+impl fmt::Debug for PlaceholderToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED_PLACEHOLDER]")
+    }
+}
+
+impl fmt::Display for PlaceholderToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED_PLACEHOLDER]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_value_redacts_debug_and_display() {
+        let raw = "sk-ant-live-super-secret-value-9999";
+        let secret = SecretValue::new(raw);
+
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(format!("{secret:#?}"), "[REDACTED]");
+        assert!(!format!("{secret:?}").contains(raw));
+        assert!(!format!("{secret}").contains(raw));
+
+        assert!(secret.ct_eq(raw));
+        assert!(!secret.ct_eq("sk-ant-live-super-secret-value-0000"));
+        assert_eq!(secret.len(), raw.len());
+        assert!(!secret.is_empty());
+    }
+
+    #[test]
+    fn placeholder_from_entropy_format_and_redaction() {
+        let session = SessionId::from_bytes([0xde, 0xad, 0xbe, 0xef]);
+        let entropy = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let token = PlaceholderToken::from_entropy(&session, entropy);
+        let expected = "bk_ph_v1_deadbeef_00112233445566778899aabbccddeeff";
+
+        assert_eq!(token.expose(), expected);
+        assert_eq!(token.session_id(), &session);
+        assert!(token.ct_eq(expected));
+        assert!(!token.ct_eq("bk_ph_v1_deadbeef_00112233445566778899aabbccddee00"));
+
+        assert_eq!(format!("{token}"), "[REDACTED_PLACEHOLDER]");
+        assert_eq!(format!("{token:?}"), "[REDACTED_PLACEHOLDER]");
+        assert_eq!(format!("{token:#?}"), "[REDACTED_PLACEHOLDER]");
+        assert!(!format!("{token:?}").contains("deadbeef"));
+        assert!(!format!("{token:?}").contains("00112233"));
+
+        let reparsed = PlaceholderToken::parse(expected.to_owned()).unwrap();
+        assert!(reparsed.ct_eq(expected));
+    }
+
+    #[test]
+    fn placeholder_parse_rejects_malformed_without_leaking_input() {
+        let bad_cases = [
+            "sk_live_secret_token_never_leak_this_12345678901234",
+            "bk_ph_v1_DEADBEEF_00112233445566778899aabbccddeeff",
+            "bk_ph_v1_deadbeef_00112233445566778899aabbccddeefg",
+            "bk_ph_v1_deadbeef_short",
+            "bk_ph_v1_deadbeef-00112233445566778899aabbccddeeff",
+            "bk_ph_v2_deadbeef_00112233445566778899aabbccddeeff",
+        ];
+
+        for bad in bad_cases {
+            let err = PlaceholderToken::parse(bad.to_owned()).unwrap_err();
+            let rendered = format!("{err} / {err:?}");
+            assert!(!rendered.contains("sk_live_secret"));
+            assert!(!rendered.contains("DEADBEEF"));
+            assert!(!rendered.contains("00112233"));
+        }
+    }
+
+    #[test]
+    fn credential_slot_validation_and_serde() {
+        let slot = CredentialSlot::parse("github_git-ro").unwrap();
+        assert_eq!(slot.as_str(), "github_git-ro");
+        let json = serde_json::to_string(&slot).unwrap();
+        assert_eq!(json, "\"github_git-ro\"");
+        let back: CredentialSlot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, slot);
+
+        assert!(CredentialSlot::parse("").is_err());
+        assert!(CredentialSlot::parse("UPPER").is_err());
+        assert!(CredentialSlot::parse("-leading-dash").is_err());
+        assert!(serde_json::from_str::<CredentialSlot>("\"bad slot\"").is_err());
+    }
+}
