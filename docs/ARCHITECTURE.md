@@ -202,7 +202,7 @@ An audit log inside the agent's writable workspace can be edited or truncated by
 ### 6.2 Fail-Closed Semantics
 - **Policy parse/load error:** Refuse to start sandbox.
 - **Proxy crash or panic:** Supervisor detects exit and terminates the sandbox immediately.
-- **Audit sink failure (disk full / OTel collector down / writer `EIO`):** Configurable (`audit_failure: fail_closed | buffer_bounded`). In `fail_closed` mode, once the bounded ring buffer fills, block new outbound requests (`503`) rather than running blind; on an unrecoverable audit writer `EIO`, the broker revokes the session immediately (exit `121`).
+- **Audit sink failure (disk full / OTel collector down / writer `EIO`):** Enforced strictly as `failure_mode = "fail_closed"` in v0.1 (degraded buffering modes deferred past v0.1): once the bounded ring buffer fills, block new outbound requests (`503`) rather than running blind; on an unrecoverable audit writer `EIO`, the broker revokes the session immediately (exit `121`).
 - **Unknown host / missing rule:** Default-deny.
 
 ### 6.3 Atomic Two-Phase Kill Switch
@@ -253,9 +253,9 @@ Every run emits a structured summary keyed by `(run_id, policy_id, policy_versio
   - `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `total_tokens` parsed in-flight from LLM JSON and SSE `usage` frames (Anthropic, OpenAI, Gemini, internal gateways) with zero agent code changes.
   - `llm_turns` (billable inference requests) tracked separately from `llm_auxiliary_calls` (`/v1/models`, `count_tokens`, health checks).
 - **Autonomy & time breakdown:**
-  - `autonomous_wall_ms` (total autonomous working minutes before completion, human intervention, or cap).
-  - `llm_inference_wait_ms` vs. `tool_and_local_exec_ms` vs. `proxy_overhead_ms` (`p50`, `p95`, `p99`).
-  - `termination_reason` (`completed`, `budget_exceeded`, `tripwire_killed`, `timeout`, `agent_error`).
+  - `autonomous_active_ms` (active autonomous working duration; `session_wall_ms = autonomous_active_ms + human_idle_ms` per [RFC-006](rfcs/006-ux-policy-governance-telemetry.md)).
+  - `llm_inference_wait_ms` vs. `tool_and_local_exec_ms` vs. cumulative `proxy_overhead_ms` (disjoint interval-union buckets summing to `autonomous_active_ms`), plus per-request `proxy_pre_us` (`p50`, `p95`, `p99`).
+  - `termination_reason` (`completed`, `agent_error`, `config_error`, `audit_fail_closed`, `budget_exceeded`, `tripwire_killed`, `timeout`, `runtime_error`, `signal_terminated`).
 - **Permission & tool/API activity by traffic class (`llm`, `scm`, `cloud`, `registry`, `internal`):**
   - `admitted_calls`, `raw_requests`, `bytes_egress`, `bytes_ingress`, and `dns_queries` (allowed vs. denied FQDNs).
   - `policy_denied_calls` (or `would_deny_calls` in `mode: audit`) and `budget_rejected_calls` (or `would_exceed_budget_calls`).
@@ -306,7 +306,7 @@ bulkhead/
 │   ├── bulkhead-broker/        # Proxy + MITM + cred injection (`tokio-rustls` + `rcgen` + `hyper-util`; + `hickory-dns` in Stage 3)
 │   ├── bulkhead-watch/         # Supervisor, cgroup/pgid kill switch, hash-chained audit sink (+ OTel)
 │   ├── bulkhead-runtime/       # Pluggable adapters (nono, microsandbox, Docker/OpenSandbox, cloud, internal)
-│   └── bulkhead-cli/           # Thin UX entrypoint (`run`, `audit`, `bench`, `redteam`)
+│   └── bulkhead-cli/           # Thin UX entrypoint (`run`, `policy`, `audit`, `report`, `compare`, `rollout-readiness`)
 ├── redteam/                    # Adversarial conformance tests run *inside* the boundary
 └── blueprints/                 # Added last, once contracts stabilize
 ```
