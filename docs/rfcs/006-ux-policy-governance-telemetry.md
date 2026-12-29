@@ -1,7 +1,7 @@
 # RFC-006: Developer UX, Declarative TOML Policy Governance & Agent Autonomy Telemetry
 
 - **Status:** Proposed (Design Locked; Pre-Code Spec for Stages 0–4)
-- **Date:** 2026-12-27
+- **Date:** 2026-12-27 (Updated 2026-12-29)
 - **Depends On:** [RFC-001 (`nono` & `nono-proxy` Evaluation)](001-nono-evaluation.md), [RFC-002 (Practical Agent & Tool Compatibility Matrix)](002-agent-tool-compatibility.md), [RFC-004 (Thin L7 Broker Seam, Atomic Revocation, Configurable Budgets & Telemetry)](004-broker-budget-revocation.md)
 - **Target Crates:** `bulkhead-core`, `bulkhead-policy`, `bulkhead-broker`, `bulkhead-watch`, `bulkhead-cli`
 
@@ -25,7 +25,7 @@ RFC-006 specifies the **developer and governance control-plane contract** on top
 
 ## 2. Minimal v0.1 Declarative TOML Policy (`bulkhead.toml`)
 
-A complete v0.1 coding-agent policy covering Pattern A (path-prefixed Anthropic/OpenAI reverse proxy) and Pattern B (ephemeral-CA TLS MITM for read-only GitHub/Git—incorporating the RFC-002 Phase B finding that modern Git Smart HTTP v2 sends `POST /*/*.git/git-upload-pack` for read-only `ls-remote`/`fetch`, while keeping `git-receive-pack` denied):
+A complete v0.1 coding-agent policy covering Pattern A (path-prefixed Anthropic/OpenAI reverse proxy) and Pattern B (ephemeral-CA TLS MITM for read-only GitHub/Git—incorporating the RFC-002 Phase B finding that modern Git Smart HTTP v2 sends `GET /<repo_path>/info/refs` and `POST /<repo_path>/git-upload-pack` with or without a `.git` suffix for read-only `ls-remote`/`fetch`, separated into two routes to avoid a `GET`/`POST` Cartesian product while keeping `git-receive-pack` denied):
 
 ```toml
 [policy]
@@ -59,10 +59,17 @@ usage_format = "none"
 credential = "anthropic"
 
 [[routes]]
-id = "github-git-ro"
+id = "github-git-ro-refs"
 transport = "pattern_b"
 target = { host = "github.com" }
-match = { methods = ["GET", "POST"], paths = ["/my-org/*.git/info/refs", "/my-org/*.git/git-upload-pack"], class = "scm", role = "tool" }
+match = { methods = ["GET"], paths = ["/my-org/*/info/refs"], class = "scm", role = "tool" }
+credential = "github"
+
+[[routes]]
+id = "github-git-ro-upload-pack"
+transport = "pattern_b"
+target = { host = "github.com" }
+match = { methods = ["POST"], paths = ["/my-org/*/git-upload-pack"], class = "scm", role = "tool" }
 credential = "github"
 
 [budgets]
@@ -85,6 +92,7 @@ idle_turn_timeout_secs = 30
 ```
 
 - **OpenAI Pattern A:** Add a `[[routes]]` block with `local_prefix = "/openai"`, `origin = "https://api.openai.com"`, `paths = ["/v1/responses"]` (`usage_format = "openai_responses"`) or `["/v1/chat/completions"]` (`usage_format = "openai_chat"`).
+- **Git optional `.git` suffix & nested groups:** Single-segment `*` matches both `/my-org/app/info/refs` and `/my-org/app.git/info/refs` (and similarly for `git-upload-pack`) in one non-overlapping pattern; for nested group hierarchies (e.g., GitLab), use multi-segment `/my-org/**/info/refs` and `/my-org/**/git-upload-pack`.
 - **macOS Go CLIs (`gh 2.80.0`):** Per [RFC-002](002-agent-tool-compatibility.md), macOS Go binaries using `Security.framework` ignore `SSL_CERT_FILE`; target them via a `pattern_a` route (`local_prefix = "/github"`, `origin = "https://api.github.com"`) or execute inside a Linux container/`microsandbox` runtime.
 - **Unconfigurable safety floors:** Cloud metadata blocks, DNS-rebinding pins, `.block_dns()`, and forbidden sandbox paths (`~/.ssh`, `~/.aws`, Keychain) are omitted from the writable TOML schema so policies cannot weaken them.
 
@@ -98,11 +106,11 @@ idle_turn_timeout_secs = 30
 | :--- | :--- | :--- |
 | **`[policy]`** | `schema_version = 1` (req), `id` (req), `version` (req), `mode = "enforce"` (`"audit" \| "enforce"`) | Fail-closed default `mode = "enforce"` if omitted; ASCII slug `[a-z0-9][a-z0-9_-]{1,63}` for `id`. |
 | **`[sandbox]`** | `runtime = "nono"`, `extra_reads = []`, `extra_writes = []`, `env_pass = ["TERM","LANG","LC_ALL"]`, `allow_loopback_upstream = false` | Every extra path is `canonicalize()`-checked against forbidden paths and broad roots (`/`, `/Users`, `$HOME`, `$HOME/Library`, `/private/tmp`, `/var/folders`). `/dev/null` RW is always granted (RFC-002 `OQ-03`). `env_pass` fails closed at `policy check` / startup if it includes dynamic-linker/runtime-injection variables (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, `RUBYOPT`, `PERL5OPT`) or any configured `[credentials.<slot>]` source env variable. |
-| **`[credentials.<slot>]`** | `source` (req URI: `env://`, `keychain://`, `file://`), `inject_header` (req), `scheme` (opt, e.g. `"Bearer"`), `require_placeholder = true` | Unknown provider scheme fails closed; forbids injecting `host`, `:authority`, `proxy-authorization`, `content-length`, `transfer-encoding`, `connection`. Never accepts raw literal secrets in TOML. |
-| **`[[routes]]`** | `id` (unique), `transport` (`"pattern_a" \| "pattern_b" \| "passthrough"`), `target`, `match.{methods,paths,class,role}`, `usage_format = "none"`, `inject_openai_stream_usage = false`, `counts_as_autonomous_activity` (default `true` for `inference`/`tool`, `false` for `auxiliary`), `credential` (opt), `large_body = "stream_with_rolling_abort"` (`\| "reject_413"`) | `pattern_a` requires `{ local_prefix, origin }`; `pattern_b`/`passthrough` require `{ host }`. `passthrough` forbids `credential` and `usage_format != "none"`. `role = "inference" \| "auxiliary"` valid only when `class = "llm"`. |
+| **`[credentials.<slot>]`** | `source` (req URI: `env://`, `keychain://`, `file://`), `inject_header` (req), `scheme` (opt, e.g. `"Bearer"`), `require_placeholder = true` | Unknown provider scheme fails closed; forbids injecting `host`, `:authority`, `proxy-authorization`, `content-length`, `transfer-encoding`, `connection`. Never accepts raw literal secrets in TOML. Each slot binds strictly to **one** canonical target—either one Pattern A `(origin, local_prefix)` or one Pattern B `host` (separate hosts such as `github.com` vs. `api.github.com` require distinct slots, e.g. `github_git` and `github_api`, which may reference the same `source` URI while minting distinct per-slot session placeholders). |
+| **`[[routes]]`** | `id` (unique), `transport` (`"pattern_a" \| "pattern_b" \| "passthrough"`), `target`, `match.{methods,paths,class,role}`, `usage_format = "none"`, `inject_openai_stream_usage = false`, `counts_as_autonomous_activity` (default `true` for `inference`/`tool`, `false` for `auxiliary`), `credential` (opt), `large_body = "stream_with_rolling_abort"` (`\| "reject_413"`) | `pattern_a` requires `{ local_prefix, origin }`; `pattern_b`/`passthrough` require `{ host }`. `passthrough` forbids `credential` and `usage_format != "none"`. `role = "inference" \| "auxiliary"` valid only when `class = "llm"`. Path globs must start with `/` and reject `.`, `..`, `%2f`/`%5c`, and NUL: `*` matches within a single non-`/` segment (`[^/]+` as standalone `/*`, `[^/]*` within a segment like `*.git`); `**` is valid only as a full segment (`/**` or `/**/`) and matches zero or more path segments. |
 | **`[budgets.<scope>]`** | Scopes: `global`, `llm`, `scm`, `cloud`, `registry`, `internal`. Caps: `max_calls`, `max_input_tokens`, `max_output_tokens`, `max_total_tokens`, `max_autonomous_minutes`, `max_egress_bytes`, `on_exhausted = "soft_deny_403"` (`\| "soft_deny_429" \| "hard_stop"`), `retry_after_secs` | Caps must be `>= 1` (`> 0.0` finite for minutes). Token caps valid only on `llm`/`global`. `retry_after_secs` valid only when `on_exhausted = "soft_deny_429"`. |
 | **`[accounting]`** | `count_auxiliary_llm_calls = false`, `charge_on_upstream_5xx = false`, `token_enforcement = "next_request"` (`\| "mid_stream_cutoff"`), `include_cache_read_in_budget = false`, `include_cache_write_in_budget = true`, `max_buffered_scan_bytes = 262_144`, `max_decompressed_tap_bytes = 8_388_608` | `max_buffered_scan_bytes` bounded to `16 KiB..=16 MiB`; `max_decompressed_tap_bytes` bounded to `256 KiB..=64 MiB`. |
-| **`[audit]`** | `state_dir = "~/.local/state/bulkhead"`, `failure_mode = "fail_closed"` (`\| "buffer_bounded"`), `channel_capacity = 256`, `durability_default = "page_cache"` (`\| "disk_barrier"`) | `state_dir` must be strictly disjoint from workspace, sandbox `TMPDIR`/`HOME`, `extra_reads`/`extra_writes`, `/private/tmp`, and `/private/var/folders`. Lowering default `channel_capacity` to `256` bounds the async `EIO` blind window while keeping headroom. Critical events (`Tripwire`, `SessionRevoked`, `BudgetHardStop`, `ProcessKilled`, genesis, shutdown) **always** use `Durability::DiskBarrier`; setting `durability_default = "disk_barrier"` incurs a `~4–7 ms` `F_FULLFSYNC` ceiling per event on macOS APFS once queued. |
+| **`[audit]`** | `state_dir = "~/.local/state/bulkhead"`, `failure_mode = "fail_closed"`, `channel_capacity = 256`, `durability_default = "page_cache"` (`\| "disk_barrier"`) | v0.1 supports `failure_mode = "fail_closed"` only (degraded buffering modes deferred past v0.1 and rejected fail-closed at parse time). `state_dir` must be strictly disjoint from workspace, sandbox `TMPDIR`/`HOME`, `extra_reads`/`extra_writes`, `/private/tmp`, and `/private/var/folders`. Lowering default `channel_capacity` to `256` bounds the async `EIO` blind window while keeping headroom. Critical events (`Tripwire`, `SessionRevoked`, `BudgetHardStop`, `ProcessKilled`, genesis, shutdown) **always** use `Durability::DiskBarrier`; setting `durability_default = "disk_barrier"` incurs a `~4–7 ms` `F_FULLFSYNC` ceiling per event on macOS APFS once queued. |
 | **`[telemetry]`** | `extract_llm_usage = true`, `idle_turn_timeout_secs = 30`, `process_cpu_sampling = false`, `otel_endpoint` (opt), `emit_summary_json = true`, `experiment_id` (opt), `experiment_arm` (opt) | `idle_turn_timeout_secs` in `5..=3600`. |
 
 ### 3.2 Hard Safety Floors (Active Even in `mode = "audit"`)
@@ -111,15 +119,15 @@ Shadow mode (`mode = "audit"`) records `Decision::WouldDeny` and `Decision::Woul
 
 1. **Cloud metadata block:** `169.254.169.254`, `169.254.170.2`, `fd00:ec2::254`, `metadata.google.internal`, `metadata.azure.internal`, and IPv4-mapped IPv6 equivalents—rejected both at policy parse time and post-DNS pre-dial.
 2. **DNS-rebinding IP pin:** Host resolves DNS and pins TCP dials to validated public IPs (blocking link-local, unspecified, multicast, CGNAT, and—unless `allow_loopback_upstream = true`—loopback/RFC1918/ULA).
-3. **Placeholder-to-host binding & exfiltration canary (Stage 3):** Canonical URI/host/Pattern-B authority parsing and target/slot classification run once purely *before* Stage 3 (before Stage 4 enforces policy denials). Stage 3 then runs before policy and budgets; any placeholder sent to an unapproved host/prefix, wrong header, URI/query, or body executes zero-I/O **Phase 1 Revoke first** (`<1ms`; `revoke_except_caller` with `5 ms` `403` flush grace on HTTP/1.1 or HTTP/2 with `active_streams <= 1` without `Connection: close`, or immediate `revoke_now()` TCP drop on multiplexed HTTP/2 with `active_streams > 1`) -> `DiskBarrier` `Tripwire` audit (yielding `event_id`) -> `403` flush / Phase 2 kill (supervisor awaits `DiskBarrier` before exit).
-4. **Authority cross-check on Pattern B:** TLS SNI must match `CONNECT` authority, and inner `Host`/`:authority` must match `CONNECT`/SNI. Ephemeral CA (`BasicConstraints::Constrained(0)`) and distinct-keypair leaf certs (`IsCa::NoCa`) always emit RFC 5280 `AKI`/`SKI` (RFC-002).
-5. **Out-of-band fail-closed audit pre-flight (Stage 2):** `OwnedPermit` reserved before Stages 3–7; fault or ring saturation under `fail_closed` returns `503` with `0` upstream hits. On writer `EIO`/`ENOSPC` under `failure_mode = "fail_closed"`, the audit writer immediately invokes `lease.revoke_now(RevocationReason::AuditFailed)` + Phase 2 kill to cut off any in-flight dials/streams inside the bounded `<= channel_capacity` async window. `File::sync_data()` maps to `fcntl(F_FULLFSYNC)` on macOS (logging a warning if a non-local mount returns `ENOTTY`/`ENOTSUP`) and `fdatasync()` on Linux.
-6. **OS sandbox floor (`nono`) & launcher hygiene:** `.proxy_only(port).block_dns()` + hard deny on `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/Library/Keychains`, Mach Keychain services, `/private/tmp`, `/private/var/folders`, and `audit.state_dir`. The parent supervisor performs `Command::env_clear().envs(allowlist)` *before* spawning `--internal-sandbox-exec` (zero secrets in `argv`), sets `FD_CLOEXEC` on any received `--notice-fd`, and sweeps/closes all FDs `>= 3` inside the single-threaded launcher immediately before `CommandExt::exec()` (`SYS_close_range` on Linux; `/dev/fd` on macOS).
+3. **Placeholder-to-host binding, mandatory placeholder auth & exfiltration canary (Stage 3 / Stage 4):** Canonical URI/host/Pattern-B authority parsing and target/slot classification run once purely *before* Stage 3 (before Stage 4 enforces policy denials). Stage 3 then runs before policy and budgets; any placeholder sent to an unapproved host/prefix, wrong header, URI/query, or body executes zero-I/O **Phase 1 Revoke first** (`<1ms`; `revoke_except_caller` with `5 ms` `403` flush grace on HTTP/1.1 or HTTP/2 with `active_streams <= 1` without `Connection: close`, or immediate `revoke_now()` TCP drop on multiplexed HTTP/2 with `active_streams > 1`) -> `DiskBarrier` `Tripwire` audit (yielding `event_id`) -> `403` flush / Phase 2 kill (supervisor awaits `DiskBarrier` before exit). On credentialed routes with `require_placeholder = true` (default), missing or foreign auth headers are hard-rejected (`401`/`403`) even in `mode = "audit"`—Stage 6 never injects a real credential unless a valid session placeholder matched (or `require_placeholder = false` is explicitly configured).
+4. **Host/authority validity & Pattern A origin requirement (hard-rejected even in `mode = "audit"`):** TLS SNI must match `CONNECT` authority, and inner `Host`/`:authority` must match `CONNECT`/SNI (alongside HTTP/1.1 absolute-form and HTTP/2 `:authority` vs. `Host` checks per RFC 9113 §8.3.1). Any `!host_valid` condition is **always hard-rejected (`400`/`403`, `Decision::Deny`) even in `mode = "audit"`**—never `WouldDeny`. Likewise, an unmatched Pattern A `local_prefix` cannot be shadow-forwarded in `mode = "audit"` because no upstream `origin` exists (hard-rejected `404`/`403`). Ephemeral CA (`BasicConstraints::Constrained(0)`) and distinct-keypair leaf certs (`IsCa::NoCa`) always emit RFC 5280 `AKI`/`SKI` (RFC-002).
+5. **Out-of-band fail-closed audit pre-flight (Stage 2):** `OwnedPermit` reserved before Stages 3–7; fault or ring saturation under `fail_closed` returns `503` with `0` upstream hits. On writer `EIO`/`ENOSPC` under `failure_mode = "fail_closed"`, the audit writer immediately invokes `lease.revoke_now(RevocationReason::AuditFailed)` + Phase 2 kill to cut off any in-flight dials/streams inside the bounded `<= channel_capacity` async window. `File::sync_data()` maps to `fcntl(F_FULLFSYNC)` on macOS and `fdatasync()` on Linux; if a non-local mount (VirtioFS, SMB, NFS) returns `ENOTTY`/`ENOTSUP` on macOS genesis `DiskBarrier`, `bulkhead` fails closed at startup (exit `120` before launching the sandbox, matching [RFC-004 §6.2](004-broker-budget-revocation.md)).
+6. **OS sandbox floor (`nono`) & launcher hygiene:** `.proxy_only(port).block_dns()` + hard deny on `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/Library/Keychains`, Mach Keychain services, `/private/tmp`, `/private/var/folders`, and `audit.state_dir`. The parent supervisor performs `Command::env_clear().envs(allowlist)` *before* spawning `--internal-sandbox-exec` (zero secrets in `argv`) and sets `FD_CLOEXEC` on the PTY master FD and any received `--notice-fd` (`>= 3`). Inside the single-threaded launcher, after reading launcher config, sweep/close all FDs `>= 3` **immediately before `Sandbox::apply_auto(&caps)`** (`SYS_close_range` on Linux; `/dev/fd` on macOS) so macOS Seatbelt does not block `/dev/fd` with `EPERM` and Linux seccomp does not block `SYS_close_range`.
 7. **Loopback `Proxy-Authorization`:** Per-session Basic auth on `CONNECT`, supporting both preemptive Basic and keep-alive `407` challenge-response (Apple `git`), with `407` retries exempt from budgets and tripwires.
 
 ### 3.3 Ambiguous-Route & Promotion-Integrity Rules
 
-- **No silent first-match-wins collisions:** Two `pattern_a` routes may share a `local_prefix` only if they share identical `origin` and `credential` (e.g., `anthropic-inference` + `anthropic-aux`). Within any `(origin, local_prefix)` or Pattern B `host`, `(method, path_pattern)` sets must be disjoint (rejecting e.g. `/v1/*` alongside `/v1/messages`, or `%2f`/`..` traversal patterns). A `credential` slot may not be bound to two distinct origins/hosts.
+- **Path-glob syntax & no silent first-match-wins collisions:** Path patterns use normalized slash-separated globs where `*` matches within a single non-`/` segment (`[^/]+` as standalone `/*`, `[^/]*` within a segment) and `**` matches zero or more segments (valid only as a full segment `/**` or `/**/`). Two `pattern_a` routes may share a `local_prefix` only if they share identical `origin` and `credential` (e.g., `anthropic-inference` + `anthropic-aux`), and two `pattern_b` routes on the same `host` may share a `credential` slot (e.g., `github-git-ro-refs` + `github-git-ro-upload-pack`). Within any `(origin, local_prefix)` or Pattern B `host`, `(method, path_pattern)` sets must be disjoint (rejecting e.g. `/v1/*` alongside `/v1/messages`, `/my-org/*/info/refs` alongside `/my-org/*.git/info/refs`, or `%2f`/`..` traversal patterns). Each `[credentials.<slot>]` binds strictly to **one** canonical target—Pattern A `(origin, local_prefix)` or Pattern B `host`—so accessing both `github.com` and `api.github.com` requires two separate slots (e.g., `github_git` and `github_api`), which may point to the same `source` URI while minting distinct per-slot session placeholders.
 - **Dual canonical policy digests (proving clean `audit` -> `enforce` promotion):**
   - `policy_digest`: SHA-256 of canonical normalized `PolicyConfig` JSON (sorted keys, normalized URLs/paths, **including** `mode`).
   - `structural_digest`: SHA-256 of canonical normalized `PolicyConfig` JSON **excluding** `policy.mode`.
@@ -224,7 +232,7 @@ Every session records `session_wall_ms = autonomous_active_ms + human_idle_ms` u
 ### 6.1 Interval-Union Bucket Precedence
 
 To prevent `>100%` double-counting under concurrent LLM + tool requests, every slice of `autonomous_active_ms` belongs to exactly one disjoint bucket:
-1. **`proxy_overhead_ms`:** Synchronous broker Stages 1–6 (`t_send_upstream - t_recv`).
+1. **`proxy_overhead_ms`:** Cumulative disjoint interval-union time spent in synchronous broker Stages 1–6 (`t_send_upstream - t_recv`; distinct from per-request `proxy_pre_us` `p50`/`p95`/`p99` quantiles).
 2. **`llm_inference_wait_ms`:** Union of open intervals `[t_send_upstream, t_finish]` across `role = "inference"` requests (covers active SSE thinking pauses).
 3. **`tool_and_local_exec_ms`:** Remaining `autonomous_active_ms` (external non-LLM HTTP calls + local command/build/test execution).
 
@@ -278,7 +286,7 @@ stateDiagram-v2
 - **Notice routing:** Emits compact host-side notices + end-of-run summary to `stderr` **only** when `stderr` is an interactive TTY (and `--quiet` is absent) or when `--verbose` is set; structured JSONL notices are available via `--notice-fd <fd>` (`FD_CLOEXEC`, not inherited by the child) or `--notice-file <path>` (outside sandbox). Repeated `429` notices for the same `(rule, method, normalized_path)` deduplicate over a 2-second window (all raw requests remain logged in `audit.jsonl`); tripwires and audit faults are never throttled.
 - **Structured HTTP headers on `403` / `429` / `503`:**
   - `X-Bulkhead-Event-Id`: monotonic `audit.jsonl` `seq`
-  - `X-Bulkhead-Rule`: matched route `id`, `budget.<scope>.<dim>`, `safety-floor.<kind>`, or `audit.sink`
+  - `X-Bulkhead-Rule`: matched route `id`, `default-deny-route`, `default-deny-egress`, `budget.<scope>.<dim>`, `safety-floor.<kind>`, or `audit.sink`
   - `X-Bulkhead-Reason`: stable snake_case code (`policy_denied`, `budget_exceeded`, `budget_hard_stop`, `tripwire_placeholder_exfil`, `tripwire_metadata_ssrf`, `session_revoked`, `audit_sink_faulted`, `audit_buffer_saturated`)
   - `X-Bulkhead-Traffic-Class`: logical class (`llm`, `scm`, `cloud`, `registry`, `internal`, `unknown`)
   - `X-Bulkhead-Budget-Remaining`: e.g., `calls=0;tokens=70350;minutes=10.8`
@@ -290,12 +298,12 @@ stateDiagram-v2
 **Developer `bulkhead run` (interactive TTY `stderr`):**
 ```text
 [bulkhead] run=20261227T030345Z-a1b2c3d4 policy=eng-dev-ro-scm@0.1.0 mode=enforce runtime=nono
-[bulkhead] BLOCKED event=18 rule=github-git-ro class=scm: POST github.com/my-org/app.git/git-receive-pack (403 policy_denied)
+[bulkhead] BLOCKED event=18 rule=default-deny-route class=scm: POST github.com/my-org/app.git/git-receive-pack (403 policy_denied)
 [bulkhead] --- summary (run=20261227T030345Z-a1b2c3d4) ---
 [bulkhead] outcome=completed exit=0 autonomous=4.2min (llm_wait=198.4s tool_exec=53.6s human_idle=0.0s proxy_pre=0.01ms/0.04ms)
 [bulkhead] tokens=179,650 (in=173,510 [cache_r=118,400 cache_w=12,300] out=6,140) llm_turns=14 aux=2
 [bulkhead] calls: llm=14/14 scm=6/7(1 denied)  attempt/admitted=1.05x  retries=0
-[bulkhead] friction: first_denial=event:18(github-git-ro) post_denial=2 calls, 11,420 tokens
+[bulkhead] friction: first_denial=event:18(default-deny-route) post_denial=2 calls, 11,420 tokens
 [bulkhead] audit: 23 events verified (chain=ok) -> ~/.local/state/bulkhead/runs/20261227T030345Z-a1b2c3d4
 ```
 
@@ -331,8 +339,8 @@ bulkhead rollout-readiness: eng-dev-ro-scm@0.1.0 (window: 7d, mode: audit, struc
 would_deny breakdown (ranked by affected runs):
   rule                  class     runs         calls  sample target
   --------------------  --------  -----------  -----  -----------------------------------------------
-  github-git-ro         scm       7/42 (16.7%)    22  POST github.com/my-org/app.git/git-receive-pack
-  npm-publish-deny      registry  3/42 ( 7.1%)    12  PUT registry.npmjs.org/@acme/pkg
+  default-deny-route    scm       7/42 (16.7%)    22  POST github.com/my-org/app.git/git-receive-pack
+  default-deny-route    registry  3/42 ( 7.1%)    12  PUT registry.npmjs.org/@acme/pkg
   default-deny-egress   unknown   2/42 ( 4.8%)     5  GET hooks.internal.example/notify
 
 verdict: REVIEW
@@ -356,15 +364,15 @@ verdict: REVIEW
 
 - **Directory durability barrier:** Immediately after creating `audit.jsonl` and immediately after atomically renaming `summary.json.tmp` -> `summary.json`, perform a one-time `sync_all()` on the parent `runs/<run_id>/` directory fd so directory entries survive power loss alongside file data.
 - **Path-overlap fail-closed guard (RFC-001 finding):** Before launching a sandbox, `canonicalize()` `state_dir` and every `CapabilitySet` path; abort with exit `120` if `state_dir` equals, contains, or lies inside any readable/writable sandbox path, `/private/var/folders`, or `/private/tmp`.
-- **Canonical `summary.json` (`schema_version = "bulkhead.summary.v1"`):** Keyed by `(run_id, session_short_id, policy_id, policy_version, policy_digest, structural_digest, mode, model, models_observed, harness, runtime, experiment_id, arm, tags)` with sections `timestamps`, `outcome`, `timing` (`session_wall_ms`, `autonomous_active_ms`, `human_idle_ms`, `autonomous_accounting_source`, `llm_inference_wait_ms`, `tool_and_local_exec_ms`, `proxy_pre_us`), `llm` (canonical `TokenUsage` + `turns`, `auxiliary_calls`, `usage_incomplete_streams`), `traffic_classes`, `friction` (`first_denial_*`, `post_denial_calls`, `post_denial_tokens`, `attempt_to_admitted_ratio`, `retry_amplification_count`, `top_rules`), `budgets` (`configured`, `remaining`, `token_overshoot`, `breached_dimensions`, `would_breach_dimensions`), `dns`, and `integrity`. Maps 1:1 to OpenTelemetry Resource/Span attributes (`bulkhead.*`, `gen_ai.request.model`).
+- **Canonical `summary.json` (`schema_version = "bulkhead.summary.v1"`):** Keyed by `(run_id, session_short_id, policy_id, policy_version, policy_digest, structural_digest, mode, model, models_observed, harness, runtime, experiment_id, arm, tags)` with sections `timestamps`, `outcome`, `timing` (`session_wall_ms`, `autonomous_active_ms`, `human_idle_ms`, `autonomous_accounting_source`, `llm_inference_wait_ms`, `tool_and_local_exec_ms`, `proxy_overhead_ms`, per-request `proxy_pre_us` `p50`/`p95`/`p99`), `llm` (canonical `TokenUsage` + `turns`, `auxiliary_calls`, `usage_incomplete_streams`), `traffic_classes`, `friction` (`first_denial_*`, `post_denial_calls`, `post_denial_tokens`, `attempt_to_admitted_ratio`, `retry_amplification_count`, `top_rules`), `budgets` (`configured`, `remaining`, `token_overshoot`, `breached_dimensions`, `would_breach_dimensions`), `dns`, and `integrity`. Maps 1:1 to OpenTelemetry Resource/Span attributes (`bulkhead.*`, `gen_ai.request.model`).
 
 ### 8.2 Deterministic Exit Codes (`bulkhead run`)
 
 | Exit Code | Meaning | `outcome.termination_reason` |
 | :---: | :--- | :--- |
 | **`0..=119`** | Agent exit code pass-through (`0` = completed, `1..=119` = agent error) | `completed` / `agent_error` |
-| **`120`** | Policy/config parse error, safety-floor violation, or state-dir overlap (sandbox not launched) | `config_error` |
-| **`121`** | Audit sink fault (`EIO`/`ENOSPC`) or saturation under `failure_mode = "fail_closed"` (writer immediately triggers `lease.revoke_now(RevocationReason::AuditFailed)` + Phase 2 kill to cut off in-flight streams inside the bounded `<= channel_capacity` async window; `sync_data()` uses `F_FULLFSYNC` on macOS—warning on `ENOTTY`/`ENOTSUP` non-local mounts—and `fdatasync()` on Linux) | `audit_fail_closed` |
+| **`120`** | Policy/config parse error, safety-floor violation, state-dir overlap, or audit genesis `DiskBarrier` failure (including macOS `F_FULLFSYNC` `ENOTTY`/`ENOTSUP` on unsupported non-local mounts per RFC-004 §6.2; sandbox not launched) | `config_error` |
+| **`121`** | Audit sink fault (`EIO`/`ENOSPC`) or saturation under `failure_mode = "fail_closed"` (writer immediately triggers `lease.revoke_now(RevocationReason::AuditFailed)` + Phase 2 kill to cut off in-flight streams inside the bounded `<= channel_capacity` async window; `sync_data()` uses `F_FULLFSYNC` on macOS and `fdatasync()` on Linux) | `audit_fail_closed` |
 | **`122`** | Policy budget exceeded under `on_exhausted = "hard_stop"` (Phase 1+2 kill) | `budget_exceeded` |
 | **`123`** | Security tripwire fired (Phase 1+2 kill) | `tripwire_killed` |
 | **`124`** | External supervisor wall-clock timeout | `timeout` |
