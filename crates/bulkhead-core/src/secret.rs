@@ -11,10 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 
 pub use secrecy::{ExposeSecret, SecretString};
-pub use zeroize::{Zeroize, Zeroizing};
+pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CoreError;
-use crate::id::{SessionId, encode_lower_hex, is_lower_hex_len};
+use crate::id::{SessionId, encode_lower_hex_into, is_lower_hex_len};
 
 /// Canonical prefix for Bulkhead v1 session placeholder tokens (RFC-004 §5).
 pub const PLACEHOLDER_PREFIX: &str = "bk_ph_v1_";
@@ -75,22 +75,35 @@ impl<'de> Deserialize<'de> for CredentialSlot {
     }
 }
 
-/// Zeroizing wrapper for a real upstream credential value.
+/// Zeroizing wrapper for a real upstream credential value (or secret sandbox
+/// environment entry such as a session placeholder or proxy auth URI).
 ///
 /// Intentionally does **not** implement `Serialize`, `Deserialize`, or
 /// `PartialEq`: callers must use [`SecretValue::ct_eq`] for comparisons and
-/// [`SecretValue::expose`] only at the final outbound header-injection site.
+/// [`SecretValue::expose`] only at the final outbound injection site.
 pub struct SecretValue {
     inner: SecretString,
 }
 
+impl ZeroizeOnDrop for SecretValue {}
+
 impl SecretValue {
     /// Wraps a raw secret string in zeroizing storage.
+    ///
+    /// Copies into an exact-capacity boxed slice and zeroizes `raw` when
+    /// `raw.capacity() > raw.len()`, preventing `String::into_boxed_str()` from
+    /// shrinking and freeing an unzeroized over-allocated heap buffer.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Self {
-        Self {
-            inner: SecretString::from(raw.into()),
-        }
+        let mut raw = raw.into();
+        let inner = if raw.capacity() > raw.len() {
+            let boxed = Box::<str>::from(raw.as_str());
+            raw.zeroize();
+            SecretString::from(boxed)
+        } else {
+            SecretString::from(raw)
+        };
+        Self { inner }
     }
 
     /// Wraps an existing [`secrecy::SecretString`].
@@ -106,6 +119,10 @@ impl SecretValue {
     }
 
     /// Constant-time comparison against a candidate string.
+    ///
+    /// Delegates to `subtle`'s `[u8]::ct_eq`, which is constant-time for
+    /// equal-length byte slices and short-circuits on length mismatch (secret
+    /// length is not hidden).
     #[must_use]
     pub fn ct_eq(&self, candidate: &str) -> bool {
         bool::from(self.expose().as_bytes().ct_eq(candidate.as_bytes()))
@@ -155,31 +172,45 @@ pub struct PlaceholderToken {
     inner: SecretString,
 }
 
+impl ZeroizeOnDrop for PlaceholderToken {}
+
 impl PlaceholderToken {
     /// Mints a valid placeholder token from a [`SessionId`] and 128 bits of
     /// caller-supplied CSPRNG entropy.
+    ///
+    /// Encodes directly into an exact-capacity buffer and zeroizes the stack
+    /// copy of `entropy` so no unzeroized hex residue is left on the heap.
     #[must_use]
-    pub fn from_entropy(session_id: &SessionId, entropy: [u8; 16]) -> Self {
+    pub fn from_entropy(session_id: &SessionId, mut entropy: [u8; 16]) -> Self {
         let mut buf = String::with_capacity(PLACEHOLDER_LEN);
         buf.push_str(PLACEHOLDER_PREFIX);
         buf.push_str(session_id.as_str());
         buf.push('_');
-        buf.push_str(&encode_lower_hex(&entropy));
+        encode_lower_hex_into(&entropy, &mut buf);
+        entropy.zeroize();
+        debug_assert_eq!(buf.len(), PLACEHOLDER_LEN);
+        debug_assert_eq!(buf.capacity(), PLACEHOLDER_LEN);
         Self {
             session_id: session_id.clone(),
             inner: SecretString::from(buf),
         }
     }
 
-    /// Validates an existing placeholder string, zeroizing the input buffer if
-    /// validation fails.
+    /// Validates an existing placeholder string, copying into an exact-capacity
+    /// zeroizing buffer and zeroizing `raw` unconditionally (avoiding
+    /// unzeroized shrinkage reallocations if `raw` had excess capacity).
     pub fn parse(mut raw: String) -> Result<Self, CoreError> {
         let validation = validate_placeholder_str(&raw);
         match validation {
-            Ok(session_id) => Ok(Self {
-                session_id,
-                inner: SecretString::from(raw),
-            }),
+            Ok(session_id) => {
+                let mut exact = String::with_capacity(PLACEHOLDER_LEN);
+                exact.push_str(&raw);
+                raw.zeroize();
+                Ok(Self {
+                    session_id,
+                    inner: SecretString::from(exact),
+                })
+            }
             Err(reason) => {
                 raw.zeroize();
                 Err(CoreError::InvalidPlaceholderFormat(reason))
@@ -201,9 +232,20 @@ impl PlaceholderToken {
     }
 
     /// Constant-time comparison against an inbound request header value.
+    ///
+    /// Constant-time for equal-length inputs (all valid placeholders share
+    /// fixed length [`PLACEHOLDER_LEN`]); short-circuits on length mismatch.
     #[must_use]
     pub fn ct_eq(&self, candidate: &str) -> bool {
         bool::from(self.expose().as_bytes().ct_eq(candidate.as_bytes()))
+    }
+
+    /// Converts this placeholder into a [`SecretValue`] for injection into
+    /// [`crate::RuntimeSpec::secret_env`] without leaving plaintext in an
+    /// ordinary `String`.
+    #[must_use]
+    pub fn into_secret_value(self) -> SecretValue {
+        SecretValue::from_secret_string(self.inner)
     }
 }
 
@@ -217,13 +259,12 @@ fn validate_placeholder_str(s: &str) -> Result<SessionId, &'static str> {
     let Some((session_part, random_part)) = rest.split_once('_') else {
         return Err("missing session/entropy separator");
     };
-    if !is_lower_hex_len(session_part, 8) {
-        return Err("session segment must be 8 lowercase hex chars");
-    }
+    let session_id = SessionId::parse(session_part)
+        .map_err(|_| "session segment must be 8 lowercase hex chars")?;
     if !is_lower_hex_len(random_part, 32) {
         return Err("entropy segment must be 32 lowercase hex chars");
     }
-    SessionId::parse(session_part).map_err(|_| "invalid session id segment")
+    Ok(session_id)
 }
 
 impl fmt::Debug for PlaceholderToken {
@@ -244,8 +285,14 @@ mod tests {
 
     #[test]
     fn secret_value_redacts_debug_and_display() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SecretValue>();
+        assert_zeroize_on_drop::<PlaceholderToken>();
+
         let raw = "sk-ant-live-super-secret-value-9999";
-        let secret = SecretValue::new(raw);
+        let mut oversized = String::with_capacity(256);
+        oversized.push_str(raw);
+        let secret = SecretValue::new(oversized);
 
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
@@ -280,8 +327,16 @@ mod tests {
         assert!(!format!("{token:?}").contains("deadbeef"));
         assert!(!format!("{token:?}").contains("00112233"));
 
-        let reparsed = PlaceholderToken::parse(expected.to_owned()).unwrap();
+        // Exercise oversized input String capacity path as well.
+        let mut oversized = String::with_capacity(256);
+        oversized.push_str(expected);
+        let reparsed = PlaceholderToken::parse(oversized).unwrap();
         assert!(reparsed.ct_eq(expected));
+        assert_eq!(reparsed.session_id(), &session);
+
+        let as_secret = reparsed.into_secret_value();
+        assert_eq!(format!("{as_secret:?}"), "[REDACTED]");
+        assert!(as_secret.ct_eq(expected));
     }
 
     #[test]

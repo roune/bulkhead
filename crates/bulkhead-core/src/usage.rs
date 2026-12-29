@@ -7,7 +7,7 @@
 //! - `output_tokens` is **inclusive** of `reasoning_tokens`.
 //! - `total_tokens() == input_tokens + output_tokens`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::CoreError;
 
@@ -21,8 +21,10 @@ pub enum UsageFormat {
     /// Anthropic Messages API (`/v1/messages`).
     AnthropicMessages,
     /// OpenAI Chat Completions API (`/v1/chat/completions`).
+    #[serde(rename = "openai_chat")]
     OpenAiChat,
     /// OpenAI Responses API (`/v1/responses`).
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
     /// Google Gemini `generateContent` / `streamGenerateContent?alt=sse`.
     GoogleGemini,
@@ -63,7 +65,11 @@ pub struct UsageResponseMeta<'a> {
 
 /// Canonical normalized LLM token usage for a single inference request
 /// (RFC-006 §5.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deserialization validates canonical subset invariants so corrupted payloads
+/// cannot violate `cache_read_tokens + cache_write_tokens <= input_tokens` or
+/// `reasoning_tokens <= output_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TokenUsage {
     /// Total effective prompt tokens (inclusive of cache read & write subsets).
     pub input_tokens: u64,
@@ -79,6 +85,34 @@ pub struct TokenUsage {
     pub model_id: Option<String>,
     /// Extraction completeness / failure status.
     pub status: UsageExtractionStatus,
+}
+
+#[derive(Deserialize)]
+struct RawTokenUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+    model_id: Option<String>,
+    status: UsageExtractionStatus,
+}
+
+impl<'de> Deserialize<'de> for TokenUsage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawTokenUsage::deserialize(deserializer)?;
+        let usage = Self {
+            input_tokens: raw.input_tokens,
+            output_tokens: raw.output_tokens,
+            cache_read_tokens: raw.cache_read_tokens,
+            cache_write_tokens: raw.cache_write_tokens,
+            reasoning_tokens: raw.reasoning_tokens,
+            model_id: raw.model_id,
+            status: raw.status,
+        };
+        usage.validate().map_err(serde::de::Error::custom)?;
+        Ok(usage)
+    }
 }
 
 impl TokenUsage {
@@ -131,22 +165,26 @@ impl TokenUsage {
         charged
     }
 
-    /// Returns `true` when cache and reasoning subsets do not exceed their
-    /// respective inclusive totals.
+    /// Returns `true` when cache and reasoning subsets do not overflow and do
+    /// not exceed their respective inclusive totals.
     #[must_use]
     pub const fn is_canonical_valid(&self) -> bool {
-        let cache_total = self
-            .cache_read_tokens
-            .saturating_add(self.cache_write_tokens);
-        cache_total <= self.input_tokens && self.reasoning_tokens <= self.output_tokens
+        match self.cache_read_tokens.checked_add(self.cache_write_tokens) {
+            Some(cache_total) => {
+                cache_total <= self.input_tokens && self.reasoning_tokens <= self.output_tokens
+            }
+            None => false,
+        }
     }
 
     /// Validates the canonical subset invariants, returning [`CoreError::InvalidTokenUsage`]
     /// on violation.
     pub fn validate(&self) -> Result<(), CoreError> {
-        let cache_total = self
-            .cache_read_tokens
-            .saturating_add(self.cache_write_tokens);
+        let Some(cache_total) = self.cache_read_tokens.checked_add(self.cache_write_tokens) else {
+            return Err(CoreError::InvalidTokenUsage(
+                "cache_read_tokens + cache_write_tokens overflows u64",
+            ));
+        };
         if cache_total > self.input_tokens {
             return Err(CoreError::InvalidTokenUsage(
                 "cache_read_tokens + cache_write_tokens exceeds input_tokens",
@@ -164,6 +202,49 @@ impl TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_format_and_status_wire_strings_match_rfc006() {
+        assert_eq!(
+            serde_json::to_string(&UsageFormat::None).unwrap(),
+            "\"none\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UsageFormat::AnthropicMessages).unwrap(),
+            "\"anthropic_messages\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UsageFormat::OpenAiChat).unwrap(),
+            "\"openai_chat\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UsageFormat::OpenAiResponses).unwrap(),
+            "\"openai_responses\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UsageFormat::GoogleGemini).unwrap(),
+            "\"google_gemini\""
+        );
+
+        assert_eq!(
+            serde_json::from_str::<UsageFormat>("\"openai_chat\"").unwrap(),
+            UsageFormat::OpenAiChat
+        );
+        assert_eq!(
+            serde_json::from_str::<UsageFormat>("\"openai_responses\"").unwrap(),
+            UsageFormat::OpenAiResponses
+        );
+        assert!(serde_json::from_str::<UsageFormat>("\"open_ai_chat\"").is_err());
+
+        assert_eq!(
+            serde_json::to_string(&UsageExtractionStatus::MissingUpstreamUsage).unwrap(),
+            "\"missing_upstream_usage\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UsageExtractionStatus::TapLimitExceeded).unwrap(),
+            "\"tap_limit_exceeded\""
+        );
+    }
 
     #[test]
     fn canonical_token_usage_accounting_and_validation() {
@@ -194,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_subset_totals() {
+    fn rejects_invalid_and_overflowing_subset_totals_including_on_deserialize() {
         let bad_cache = TokenUsage {
             input_tokens: 100,
             output_tokens: 50,
@@ -206,6 +287,22 @@ mod tests {
         };
         assert!(!bad_cache.is_canonical_valid());
         assert!(bad_cache.validate().is_err());
+        let bad_json = serde_json::to_string(&bad_cache).unwrap();
+        assert!(serde_json::from_str::<TokenUsage>(&bad_json).is_err());
+
+        let overflow_cache = TokenUsage {
+            input_tokens: u64::MAX,
+            output_tokens: 10,
+            cache_read_tokens: u64::MAX,
+            cache_write_tokens: u64::MAX,
+            reasoning_tokens: 0,
+            model_id: None,
+            status: UsageExtractionStatus::Ok,
+        };
+        assert!(!overflow_cache.is_canonical_valid());
+        assert!(overflow_cache.validate().is_err());
+        let overflow_json = serde_json::to_string(&overflow_cache).unwrap();
+        assert!(serde_json::from_str::<TokenUsage>(&overflow_json).is_err());
 
         let bad_reasoning = TokenUsage {
             input_tokens: 100,
@@ -218,5 +315,7 @@ mod tests {
         };
         assert!(!bad_reasoning.is_canonical_valid());
         assert!(bad_reasoning.validate().is_err());
+        let bad_reason_json = serde_json::to_string(&bad_reasoning).unwrap();
+        assert!(serde_json::from_str::<TokenUsage>(&bad_reason_json).is_err());
     }
 }

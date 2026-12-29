@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::error::CoreError;
 use crate::id::{PolicyMode, SessionId};
 use crate::secret::CredentialSlot;
 
@@ -70,7 +71,8 @@ pub enum EndpointRole {
     Tool,
 }
 
-/// Zero-dependency HTTP method enum serializing as canonical uppercase strings.
+/// Zero-dependency HTTP method enum validated against RFC 9110 `tchar` tokens
+/// and serialized as canonical uppercase strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
     /// `GET`
@@ -91,25 +93,59 @@ pub enum HttpMethod {
     Connect,
     /// `TRACE`
     Trace,
-    /// Non-standard or extension HTTP method (stored uppercase).
+    /// Validated non-standard RFC 9110 HTTP method token (stored uppercase).
     Other(String),
 }
 
+const fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 impl HttpMethod {
-    /// Parses an HTTP method string into its canonical uppercase variant.
-    #[must_use]
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.to_ascii_uppercase().as_str() {
-            "GET" => Self::Get,
-            "POST" => Self::Post,
-            "PUT" => Self::Put,
-            "PATCH" => Self::Patch,
-            "DELETE" => Self::Delete,
-            "HEAD" => Self::Head,
-            "OPTIONS" => Self::Options,
-            "CONNECT" => Self::Connect,
-            "TRACE" => Self::Trace,
-            other => Self::Other(other.to_owned()),
+    /// Parses and validates an HTTP method token (RFC 9110 `1*tchar`),
+    /// normalizing to canonical uppercase without allocating for standard
+    /// methods.
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        if raw.is_empty() || !raw.bytes().all(is_rfc9110_tchar) {
+            return Err(CoreError::InvalidHttpMethod(raw.to_owned()));
+        }
+        if raw.eq_ignore_ascii_case("GET") {
+            Ok(Self::Get)
+        } else if raw.eq_ignore_ascii_case("POST") {
+            Ok(Self::Post)
+        } else if raw.eq_ignore_ascii_case("PUT") {
+            Ok(Self::Put)
+        } else if raw.eq_ignore_ascii_case("PATCH") {
+            Ok(Self::Patch)
+        } else if raw.eq_ignore_ascii_case("DELETE") {
+            Ok(Self::Delete)
+        } else if raw.eq_ignore_ascii_case("HEAD") {
+            Ok(Self::Head)
+        } else if raw.eq_ignore_ascii_case("OPTIONS") {
+            Ok(Self::Options)
+        } else if raw.eq_ignore_ascii_case("CONNECT") {
+            Ok(Self::Connect)
+        } else if raw.eq_ignore_ascii_case("TRACE") {
+            Ok(Self::Trace)
+        } else {
+            Ok(Self::Other(raw.to_ascii_uppercase()))
         }
     }
 
@@ -146,7 +182,7 @@ impl Serialize for HttpMethod {
 impl<'de> Deserialize<'de> for HttpMethod {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Ok(Self::from_str_lossy(&raw))
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -189,11 +225,15 @@ pub struct RequestMeta {
 
 /// Read-only session snapshot passed alongside [`RequestMeta`] to
 /// [`crate::PolicyEngine::evaluate`].
+///
+/// `SessionState.mode` reflects the effective session enforcement mode
+/// (including any CLI `--mode` override) and takes precedence over the policy's
+/// default [`crate::PolicyIdentity::mode`] during evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     /// Active session identifier.
     pub session_id: SessionId,
-    /// Active policy enforcement mode (`audit` or `enforce`).
+    /// Effective session enforcement mode (`audit` or `enforce`).
     pub mode: PolicyMode,
     /// Whether Phase 1 logical revocation has already latched.
     pub revoked: bool,
@@ -214,7 +254,7 @@ pub enum BudgetScope {
 }
 
 /// Specific resource dimension enforced by a budget cap (RFC-004 §4.1, RFC-006 §3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetDimension {
     /// Non-refilling admitted L7 request cap.
@@ -233,16 +273,19 @@ pub enum BudgetDimension {
 
 /// Policy-configured action when a budget cap is reached (RFC-004 §4.2, RFC-006 §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(tag = "mode")]
 pub enum ExhaustionMode {
     /// Return non-retryable HTTP `403` with `X-Bulkhead-Budget-Exhausted: true`.
+    #[serde(rename = "soft_deny_403")]
     SoftDeny403,
     /// Return retryable HTTP `429` with optional `Retry-After` seconds.
+    #[serde(rename = "soft_deny_429")]
     SoftDeny429 {
         /// Optional `Retry-After` header value in seconds.
         retry_after_secs: Option<u32>,
     },
     /// Execute Phase 1 lease revocation + Phase 2 kill (`budget_exceeded`).
+    #[serde(rename = "hard_stop")]
     HardStop,
 }
 
@@ -296,6 +339,12 @@ pub enum DecisionReason {
     TripwirePlaceholderExfil,
     /// Terminated by cloud metadata SSRF floor.
     TripwireMetadataSsrf,
+    /// Terminated by denied egress burst tripwire.
+    TripwireDeniedBurst,
+    /// Terminated by DNS anomaly tripwire.
+    TripwireDnsAnomaly,
+    /// Terminated by forbidden control-path write tripwire.
+    TripwireForbiddenWrite,
     /// Rejected because the session lease was already revoked.
     SessionRevoked,
     /// Blocked because the audit sink latched unhealthy (`fail_closed`).
@@ -308,6 +357,8 @@ pub enum DecisionReason {
     MissingPlaceholder,
     /// Hard-rejected because a Pattern A request matched no configured `local_prefix`.
     UnmatchedPrefix,
+    /// Rejected with HTTP `413` under `large_body = "reject_413"` (RFC-002 / RFC-006 §3.1).
+    RequestBodyTooLarge,
     /// Upstream response completed normally.
     UpstreamCompleted,
     /// Downstream client disconnected before upstream EOF.
@@ -328,12 +379,16 @@ impl DecisionReason {
             Self::BudgetHardStop => "budget_hard_stop",
             Self::TripwirePlaceholderExfil => "tripwire_placeholder_exfil",
             Self::TripwireMetadataSsrf => "tripwire_metadata_ssrf",
+            Self::TripwireDeniedBurst => "tripwire_denied_burst",
+            Self::TripwireDnsAnomaly => "tripwire_dns_anomaly",
+            Self::TripwireForbiddenWrite => "tripwire_forbidden_write",
             Self::SessionRevoked => "session_revoked",
             Self::AuditSinkFaulted => "audit_sink_faulted",
             Self::AuditBufferSaturated => "audit_buffer_saturated",
             Self::InvalidHostAuthority => "invalid_host_authority",
             Self::MissingPlaceholder => "missing_placeholder",
             Self::UnmatchedPrefix => "unmatched_prefix",
+            Self::RequestBodyTooLarge => "request_body_too_large",
             Self::UpstreamCompleted => "upstream_completed",
             Self::ClientDisconnectedMidStream => "client_disconnected_mid_stream",
             Self::SessionRevokedStreamDropped => "session_revoked_stream_dropped",
@@ -365,7 +420,7 @@ pub enum Decision {
         rule_id: String,
         /// Stable denial reason code.
         reason: DecisionReason,
-        /// HTTP status code returned to the client (`400`, `401`, `403`, `404`).
+        /// HTTP status code returned to the client (`400`, `401`, `403`, `404`, `413`).
         status_code: u16,
     },
     /// Shadow-mode (`mode = "audit"`) record of a request that would be denied
@@ -382,7 +437,7 @@ pub enum Decision {
         scope: BudgetScope,
         /// Exhausted budget dimension.
         dimension: BudgetDimension,
-        /// Configured exhaustion behavior (`403`, `429`, or `hard_stop`).
+        /// Configured exhaustion behavior (`soft_deny_403`, `soft_deny_429`, or `hard_stop`).
         exhaustion: ExhaustionMode,
     },
     /// Shadow-mode (`mode = "audit"`) record of a budget cap that would have
@@ -442,14 +497,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_method_serializes_uppercase() {
-        let get = HttpMethod::from_str_lossy("get");
+    fn http_method_validates_rfc9110_and_serializes_uppercase() {
+        let get = HttpMethod::parse("get").unwrap();
         assert_eq!(get, HttpMethod::Get);
         assert_eq!(serde_json::to_string(&get).unwrap(), "\"GET\"");
 
         let custom: HttpMethod = serde_json::from_str("\"propfind\"").unwrap();
         assert_eq!(custom, HttpMethod::Other("PROPFIND".to_owned()));
         assert_eq!(serde_json::to_string(&custom).unwrap(), "\"PROPFIND\"");
+
+        assert!(HttpMethod::parse("").is_err());
+        assert!(HttpMethod::parse("GET\r\nHost: evil").is_err());
+        assert!(HttpMethod::parse("GET POST").is_err());
+        assert!(serde_json::from_str::<HttpMethod>("\"\"").is_err());
+        assert!(serde_json::from_str::<HttpMethod>("\"BAD\\r\\n\"").is_err());
+    }
+
+    #[test]
+    fn exhaustion_mode_and_wire_strings_match_rfc006() {
+        assert_eq!(
+            serde_json::to_string(&ExhaustionMode::SoftDeny403).unwrap(),
+            "{\"mode\":\"soft_deny_403\"}"
+        );
+        assert_eq!(
+            serde_json::to_string(&ExhaustionMode::SoftDeny429 {
+                retry_after_secs: Some(2),
+            })
+            .unwrap(),
+            "{\"mode\":\"soft_deny_429\",\"retry_after_secs\":2}"
+        );
+        assert_eq!(
+            serde_json::to_string(&ExhaustionMode::HardStop).unwrap(),
+            "{\"mode\":\"hard_stop\"}"
+        );
+        assert!(serde_json::from_str::<ExhaustionMode>("{\"mode\":\"soft_deny403\"}").is_err());
+
+        assert_eq!(
+            serde_json::to_string(&TransportMode::PatternA).unwrap(),
+            "\"pattern_a\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TransportMode::PatternB).unwrap(),
+            "\"pattern_b\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DecisionReason::RequestBodyTooLarge).unwrap(),
+            "\"request_body_too_large\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DecisionReason::TripwirePlaceholderExfil).unwrap(),
+            "\"tripwire_placeholder_exfil\""
+        );
     }
 
     #[test]

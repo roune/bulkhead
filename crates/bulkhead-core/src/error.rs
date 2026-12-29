@@ -21,6 +21,14 @@ pub enum CoreError {
     #[error("invalid policy id '{0}': expected 2..=64 ASCII slug chars [a-z0-9_-]")]
     InvalidPolicyId(String),
 
+    /// Policy version did not match non-empty printable ASCII (`1..=64` chars).
+    #[error("invalid policy version '{0}': expected 1..=64 printable non-whitespace ASCII chars")]
+    InvalidPolicyVersion(String),
+
+    /// HTTP method did not match a valid RFC 9110 token.
+    #[error("invalid http method '{0}': expected non-empty RFC 9110 token")]
+    InvalidHttpMethod(String),
+
     /// SHA-256 digest did not match 64 lowercase hexadecimal characters.
     #[error("invalid sha256 digest '{0}': expected 64 lowercase hex characters")]
     InvalidSha256Digest(String),
