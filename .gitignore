@@ -1,0 +1,26 @@
+# Local agent instructions (kept private)
+GEMINI.md
+AGENTS.md
+CLAUDE.local.md
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Throwaway engineering spikes & local run caches (local only)
+/spikes/
+/.cache/
+
+# Local content & video production drafts (kept private)
+/content/
+
+# Local secrets & ephemeral certs/keys
+.env
+.env.*
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/

@@ -16,7 +16,7 @@ After auditing the source code and running 7 empirical probes on macOS arm64, Bu
 | Component | Decision | Rationale |
 | :--- | :--- | :--- |
 | **`nono` crate** (local OS sandbox) | **Embed** in `bulkhead-runtime` (via single-threaded re-exec launcher, `default-features = false`) | Clean, policy-free `CapabilitySet` + `Sandbox::apply_auto` primitive covering macOS Seatbelt and Linux Landlock/seccomp. Crucial advantage over wrapping `nono-cli`: the Rust crate exposes `CapabilitySet::block_dns()`, which closes a live macOS `/var/run/mDNSResponder` DNS exfiltration channel that `nono-cli` leaves open by default. |
-| **`nono-proxy` crate** (L7 proxy/broker) | **Do not embed; study & reference** while building Bulkhead's thin L7 broker seam in `bulkhead-broker` | Fails five core Bulkhead invariants: (1) `ProxyHandle::shutdown()` does not terminate active SSE streams, opaque `CONNECT` tunnels, or multiplexed HTTP/2 connections; (2) no non-refilling L7 call budgets, traffic-class accounting, retry-amplification tracking, or per-phase latency/byte telemetry; (3) no pluggable `PolicyEngine` trait and fail-open `AuditSink`; (4) exact `rustls = "=0.23.46"` pin + 362–367 un-feature-gated normal dependencies (`ring` + `aws-lc-sys` + AWS SDKs + SPIFFE/tonic, 22 MB probe binary); (5) concrete `CredentialStore` rather than a pluggable `CredentialProvider` trait. |
+| **`nono-proxy` crate** (L7 proxy/broker) | **Do not embed; study & reference** while building Bulkhead's thin L7 broker seam in `bulkhead-broker` | Fails five core Bulkhead invariants: (1) `ProxyHandle::shutdown()` does not terminate active SSE streams, opaque `CONNECT` tunnels, or multiplexed HTTP/2 connections; (2) no non-refilling L7 call budgets, traffic-class accounting, retry-amplification tracking, or per-phase latency/byte telemetry; (3) no pluggable `PolicyEngine` trait and fail-open `AuditSink`; (4) exact `rustls = "=0.23.46"` pin + 262 distinct un-feature-gated normal crates (362 raw with `(*)`; `ring` + `aws-lc-sys` + AWS SDKs + SPIFFE/tonic, 22 MB unstripped probe binary); (5) concrete `CredentialStore` rather than a pluggable `CredentialProvider` trait. |
 
 > [!NOTE]
 > If a deployment only needs single-host macOS/Linux sandboxing with phantom credentials, TLS MITM, and AWS SigV4 signing—without L7 call caps, controlled A/B benchmarking, cross-runtime policy uniformity (`microsandbox`, containers, cloud VMs), or `<1ms` active-stream revocation—`nono` alone already solves that problem. Bulkhead's custom proxy engineering is justified specifically for the missing control-plane seam documented in Section 3.
@@ -29,7 +29,7 @@ After auditing the source code and running 7 empirical probes on macOS arm64, Bu
 - **OS Sandboxing (`sandbox/macos.rs`, `sandbox/linux.rs`, `sandbox/mod.rs`):**
   - Pure, irreversible primitive: `Sandbox::apply_auto(&CapabilitySet)` applies macOS Seatbelt (`sandbox_init`) or Linux Landlock (with automatic seccomp fallback on older kernels, plus opt-in Linux namespaces/mount masks).
   - Supports `NetworkMode::Blocked`, `NetworkMode::ProxyOnly { port, bind_ports }`, and `NetworkMode::AllowAll`.
-  - Exposes `CapabilitySet::block_dns()` to suppress Seatbelt's implicit `/var/run/mDNSResponder` allow rules (enabled by default).
+  - Exposes `CapabilitySet::block_dns()` to suppress Seatbelt's implicit `/var/run/mDNSResponder` allow rules (which are enabled by default unless `block_dns()` is called).
   - Hardens macOS Seatbelt against Mach Keychain bypasses (`com.apple.SecurityServer`, `securityd`, `security.keychaind`, `secd`, `security.agent`) and restricts `process-exec*` and `file-map-executable` to readable paths.
 - **Additional Built-In Modules:**
   - `audit.rs`: Append-only NDJSON audit recorder (`AuditRecorder`, `verify_audit_log`) with monotonic sequence numbers, SHA-256 rolling chain hash, and Merkle leaf hashes.
@@ -51,18 +51,19 @@ After auditing the source code and running 7 empirical probes on macOS arm64, Bu
 
 ### 2.3 Dependency & Footprint Audit
 
-Measured with `cargo tree --offline -e normal` (excluding `dev-dependencies`):
+Measured with `cargo tree --offline -e normal --prefix none | sed 's/ (\*)$//' | sort -u | wc -l` (distinct `(name, version)` transitive crates excluding the root package and `dev-dependencies`, stripping `(*)` deduplication markers so shared crates are not double-counted; raw `cargo tree` line counts including `(*)` markers are noted in parentheses):
 
-| Crate / Feature Set | Normal Transitive Crates | Notable Heavy / Pinned Dependencies |
+| Crate / Feature Set | Distinct Normal Crates | Notable Heavy / Pinned Dependencies |
 | :--- | :---: | :--- |
-| `nono` (`--no-default-features`) | **151** | `sigstore-verify` (pulls `rustls-webpki` -> `aws-lc-rs` -> `aws-lc-sys` unconditionally); `typify`/`syn`/`prettyplease` build deps. No `rustls` pin. |
-| `nono` (default) | **159** | Adds `keyring` (`apple-native-keyring-store` / `zbus-secret-service`). |
-| `nono-proxy` (`--no-default-features`) | **362** | Pins **`rustls = "=0.23.46"`** (`ring` feature). Unconditionally compiles **both** `ring v0.17.14` and `aws-lc-sys v0.47.0`, plus `aws-config`, `aws-sigv4`, `aws-sdk-{signin,sts,sso,ssooidc}`, `spiffe` (`tonic`/`prost`), `hyper v1.13`, `h2 v0.4`, `rcgen v0.14`, `sigstore-verify`. |
-| `nono-proxy` (default) | **367** | Adds `keyring`. |
+| `nono` (`--no-default-features`) | **115** (`116` incl. root; `151` raw w/ `(*)`) | `sigstore-verify` (unconditional, `default-features = false`) pulls `rustls-webpki` (`[alloc,std]` only — **zero** `aws-lc-rs`, `aws-lc-sys`, `ring`, or `rustls`); `typify`/`syn`/`prettyplease` are build dependencies (excluded from the normal count). No `rustls` pin. |
+| `nono` (default) | — (`159` raw w/ `(*)`) | Adds `keyring` (`apple-native-keyring-store` / `zbus-secret-service`). |
+| `nono-proxy` (`--no-default-features`) | **262** (`263` incl. root; `362` raw w/ `(*)`) | Pins **`rustls = "=0.23.46"`** (`ring` feature). Unconditionally compiles **both** `ring v0.17.14` and `aws-lc-sys v0.47.0`, plus `aws-config`, `aws-sigv4`, `aws-sdk-{signin,sts,sso,ssooidc}`, `spiffe` (`tonic`/`prost`), `hyper v1.13`, `h2 v0.4`, `rcgen v0.14`, `sigstore-verify`. |
+| `nono-proxy` (default) | — (`367` raw w/ `(*)`) | Adds `keyring`. |
 
 - Compiled release binary sizes (macOS arm64, `opt-level=3`, `lto=false`):
-  - `nono` CLI (stripped): **26 MB** (`2m 14s` clean build)
+  - `nono` CLI (stripped, default features + CLI/undo/sigstore-sign): **26 MB** (`2m 14s` clean build)
   - Minimal 210-LOC consumer binary importing `nono` + `nono-proxy` (`default-features = false`, unstripped): **22 MB** (`1m 28s` clean build)
+  - *Note:* These two figures are not a strict apples-to-apples stripped/unstripped comparison (`nono` CLI is stripped with default/CLI/undo/sigstore-sign features, whereas the minimal consumer is unstripped with `default-features = false`). Spike 2 (**3.1 MB**, plaintext HTTP/1.1) and Spike 3 (**9.3 MB**, TLS MITM + H2) subsequently provide unstripped `nono`-embedded baselines without `nono-proxy`.
 
 ---
 
@@ -85,17 +86,17 @@ Measured with `cargo tree --offline -e normal` (excluding `dev-dependencies`):
 
 ## 4. Empirical Probe Results (macOS arm64)
 
-All probes ran on macOS `27.2.1` (`arm64`) against the compiled `nono 0.83.0` binary and a standalone `nono-embed-probe` Rust binary backed by a local loopback HTTP/SSE mock server (no external API keys used).
+All probes ran on macOS `27.2.1` (`arm64`) against the compiled `nono 0.83.0` binary and a standalone `nono-embed-probe` Rust binary backed by a local loopback HTTP/SSE mock server (no external API keys used). Only macOS Seatbelt was empirically validated here; Linux Landlock/seccomp parity—specifically verifying UDP/53 and Unix-socket blocking alongside Landlock 6.7+'s TCP-only network rules—is gated on RFC-003.
 
 ### Probe 1 — Startup & Proxy Latency Baseline (`N=10` per case)
 
-| Invocation | Min | p50 | p95 | Max | Notes |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| `/usr/bin/true` (unwrapped baseline) | `3.3 ms` | `3.9 ms` | `5.0 ms` | `5.0 ms` | Reference fork/exec cost |
-| `nono -s wrap --allow <ws> --block-net -- /usr/bin/true` | `70.6 ms` | `72.1 ms` | `76.1 ms` | `76.1 ms` | Direct exec; Seatbelt apply + profile load |
-| `nono -s run --allow <ws> --block-net -- /usr/bin/true` | `127.8 ms` | `135.7 ms` | `153.5 ms` | `153.5 ms` | Supervised mode + session audit setup |
-| `nono -s run --allow <ws> --allow-domain example.com -- /usr/bin/true` | `134.0 ms` | `140.5 ms` | `366.5 ms` | `366.5 ms` | Supervised + `nono-proxy` + native root certs |
-| Embedded `nono_proxy::start()` (in-process, Probe 7) | — | `2.13 ms` | — | — | Single startup; reverse-proxy loopback echo took `3.57 ms` |
+| Invocation | Min | p50 | Max (`p95 == Max` at `N=10`) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `/usr/bin/true` (unwrapped baseline) | `3.3 ms` | `3.9 ms` | `5.0 ms` | Reference fork/exec cost |
+| `nono -s wrap --allow <ws> --block-net -- /usr/bin/true` | `70.6 ms` | `72.1 ms` | `76.1 ms` | Direct exec; Seatbelt apply + profile load |
+| `nono -s run --allow <ws> --block-net -- /usr/bin/true` | `127.8 ms` | `135.7 ms` | `153.5 ms` | Supervised mode + session audit setup |
+| `nono -s run --allow <ws> --allow-domain example.com -- /usr/bin/true` | `134.0 ms` | `140.5 ms` | `366.5 ms` | Supervised + `nono-proxy` + native root certs |
+| Embedded `nono_proxy::start()` (in-process, Probe 7) | — | — | — | Single run (`N=1`): `2.13 ms` startup; reverse-proxy loopback echo took `3.57 ms` |
 
 ### Probes 2–6 — Adversarial Boundary Probes (`nono 0.83.0` CLI)
 
@@ -111,7 +112,9 @@ All probes ran on macOS `27.2.1` (`arm64`) against the compiled `nono 0.83.0` bi
 | **4b** | OS resolver IPC: `socket.getaddrinfo("example.com", 80)` | `--block-net` & `--allow-domain github.com` | **`rc=0`, resolved live IP `172.66.147.243`** via `/var/run/mDNSResponder` | **FAIL (CLI covert DNS channel)** |
 | **5a** | Read/write host audit file outside `<ws>`, list `~/.ssh` & `~/.aws` | `--block-net` | `PermissionError: [Errno 1] Operation not permitted` (`rc=1`) | **PASS** (workspace R/W succeeded) |
 | **6a** | Detached `os.setsid()` grandchild; kill `nono` with `SIGTERM` | `--block-net` | `nono` exited in `243.1 ms`; **grandchild survived**, heartbeat advanced `1 -> 7` | **FAIL (macOS `setsid()` caveat)** |
-| **6b** | Detached `os.setsid()` grandchild; kill `nono` with `SIGKILL` | `--block-net` | `nono` exited in `0.8 ms`; **grandchild survived**, heartbeat advanced `1 -> 5` | **FAIL (macOS `setsid()` caveat)** |
+| **6b** | Detached `os.setsid()` grandchild; kill `nono` with `SIGKILL` | `--block-net` | `nono` exited in `0.8 ms`; **grandchild survived**, heartbeat advanced `1 -> 5` | **FAIL (macOS supervisor-SIGKILL orphan survival)** |
+
+*Probe 6a vs. 6b distinction:* Probe 6a (`SIGTERM`) validly demonstrates the macOS `setsid()` process-group escape. Probe 6b (`SIGKILL`) reflects a separate OS-level constraint: because `SIGKILL` is uncatchable and macOS lacks `PR_SET_PDEATHSIG`/cgroups, *even a non-`setsid()` child* survives abrupt supervisor `SIGKILL`.
 
 > [!NOTE]
 > Additional `nono-cli` fail-closed behavior observed during setup: `nono` refuses to start if `XDG_STATE_HOME` falls inside a granted system read path (e.g., `/private/var/folders/...`), preventing accidental sandbox read access to its own audit/session state directory. It also fails closed when invoked non-interactively without `--allow-cwd` or an explicit `--allow` covering the working directory.
@@ -143,8 +146,12 @@ All probes ran on macOS `27.2.1` (`arm64`) against the compiled `nono 0.83.0` bi
    Sandbox::apply_auto(&caps)?;
    let err = Command::new(program).args(args).exec();
    ```
+   Mandatory Unix sandbox invariants for `bulkhead --internal-sandbox-exec`:
+   - **Pre-spawn environment scrubbing:** The parent supervisor must build the child with `Command::env_clear().envs(allowlist)` (never passing real host secrets in env or `argv`) *before* spawning `--internal-sandbox-exec`.
+   - **Post-sandbox FD sweep (`>= 3`):** Because Seatbelt/Landlock do not revoke already-open inherited FDs (e.g., from parent shells, CI harnesses, or C/FFI libraries), the single-threaded launcher must sweep/close all FDs `>= 3` right before `CommandExt::exec()` (`SYS_close_range(3, u32::MAX, 0)` on Linux 5.9+; `/dev/fd` enumeration excluding the dirfd on macOS—never `opendir` inside `pre_exec`).
+   - **Headless vs. interactive TTY/PTY isolation:** Headless runs use `Stdio::null()`/`Stdio::piped()` + `setpgid(0, 0)`. Interactive TUI runs (`claude`, `codex`) must allocate a dedicated PTY proxy (`openpty` + `setsid` + `TIOCSCTTY`, forwarding `SIGWINCH` and restoring host termios via RAII `Drop`) so `setpgid` does not trigger `SIGTTIN`/`SIGTTOU` on the host TTY and the agent is decoupled from the host controlling terminal.
 2. **Avoiding Workspace Dependency Conflicts:**
-   Not depending on `nono-proxy` avoids inheriting its exact `rustls = "=0.23.46"` pin and dual-crypto (`ring` + `aws-lc-sys`) + AWS/SPIFFE transitive tree (`362` crates) inside `bulkhead-broker`. Keeping `nono` (`default-features = false`, `151` crates) isolated inside `bulkhead-runtime` keeps `bulkhead-core`, `bulkhead-policy`, and `bulkhead-broker` lightweight and free to track current `hyper`/`rustls`/`hudsucker`/`hickory-dns` versions.
+   Not depending on `nono-proxy` avoids inheriting its exact `rustls = "=0.23.46"` pin and dual-crypto (`ring` + `aws-lc-sys`) + AWS/SPIFFE transitive tree (`262` distinct normal crates; `362` raw with `(*)`). Keeping `nono` (`default-features = false`, `115` distinct normal crates) scoped to `bulkhead-runtime` isolates per-crate builds and tests (e.g., `cargo test -p bulkhead-broker`) under Cargo's feature resolver. The unified `bulkhead-cli` binary links both `bulkhead-runtime` and `bulkhead-broker`—so Cargo unifies dependencies across the final binary—but the resulting graph stays single-crypto and free of version pins because `nono --no-default-features` pulls zero `aws-lc-sys`/`ring`/`rustls` while `bulkhead-broker` standardizes on `aws-lc-rs` (per RFC-002) alongside current `hyper`/`rustls`/`hickory-dns` versions.
 3. **Patterns Worth Carrying Over from `nono-proxy` into `bulkhead-broker`:**
    Even without linking `nono-proxy`, its source is a high-value reference for real protocol edge cases:
    - `NO_PROXY` validation and conflict rejection (`config.rs:422-756`)
@@ -158,6 +165,6 @@ All probes ran on macOS `27.2.1` (`arm64`) against the compiled `nono 0.83.0` bi
 
 ## 6. Follow-Up Actions
 
-1. **Sync [ARCHITECTURE.md](../ARCHITECTURE.md):** Update Section 2.1's `nono` / `nono-proxy` rows and link RFC-001 in Section 10.
-2. **Proceed to Spike 2 (Core Proxy/Supervisor Seam):** Build a minimal standalone Rust reverse-proxy + supervisor prototype proving what `nono-proxy` lacked: `<1ms` atomic lease revocation that immediately aborts active SSE streams (via `tokio_util::sync::CancellationToken` + `AtomicBool`), hard non-refilling `max_calls` budgets (`429` vs `403` vs `hard_stop`), retry-amplification counters, per-phase latency metrics, and fail-closed out-of-band JSONL audit logging—paired with `nono` `.proxy_only(port).block_dns()`.
-3. **Carry Probe 6 into RFC-003:** Compare `nono` (Seatbelt) vs. `microsandbox` (Apple Hypervisor) on macOS to quantify the startup/overhead cost of closing the `setsid()` orphan escape hatch.
+1. **Sync [ARCHITECTURE.md](../ARCHITECTURE.md) *(Completed)*:** Updated Section 2.1's `nono` / `nono-proxy` rows and linked RFC-001 in Section 10.
+2. **Spike 2 & Broker Design (carried into RFC-002 / RFC-004):** Build and validate a standalone Rust proxy + supervisor seam proving what `nono-proxy` lacked—`<1ms` atomic lease revocation that immediately aborts active SSE/H2 streams (via `tokio_util::sync::CancellationToken` + `AtomicBool`), hard non-refilling `max_calls` budgets (`429` vs `403` vs `hard_stop`), retry-amplification counters, per-phase latency metrics, and fail-closed out-of-band JSONL audit logging—paired with `nono` `.proxy_only(port).block_dns()`.
+3. **Carry Probe 6 & Linux Parity into RFC-003:** Compare `nono` (Seatbelt) vs. `microsandbox` (Apple Hypervisor) on macOS to quantify the startup/overhead cost of closing the `setsid()` and supervisor-`SIGKILL` orphan escape hatches, and validate Linux Landlock/seccomp parity (including UDP/53 and Unix-socket blocking alongside Landlock 6.7+'s TCP-only network rules).
