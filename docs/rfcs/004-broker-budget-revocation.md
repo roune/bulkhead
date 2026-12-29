@@ -153,10 +153,10 @@ To let a SecOps director or platform team compare agent behavior across evolving
 ## 6. Fail-Closed Hash-Chained Audit Sink & Durability Budget
 
 ### 6.1 Out-of-Band Placement, Exclusive Creation & Canonical Chain Format
-The JSONL file resides strictly outside the sandbox's `CapabilitySet` (and outside macOS system read prefixes such as `/private/var/folders`) and opens with `.create_new(true)` per session (or explicit chain verification + resume) so an existing log can never have a second genesis record appended. Immediately after creating `audit.jsonl` (and again after the atomic `summary.json` rename at shutdown), `bulkhead-watch` issues a one-time `sync_all()` on the parent run directory fd for directory-entry durability. Each line serializes `AuditEntry { prev_hash, entry_hash, payload }`:
+The JSONL file resides strictly outside the sandbox's `CapabilitySet` (and outside macOS system read prefixes such as `/private/var/folders`) and opens with `.create_new(true)` per session (or explicit chain verification + resume) so an existing log can never have a second genesis record appended. Immediately after creating `audit.jsonl` (and again after the atomic `summary.json` rename at shutdown), `bulkhead-watch` issues a one-time `sync_all()` on the parent run directory fd for directory-entry durability. Each line serializes `AuditEnvelope { seq, prev_hash, entry_hash, payload }`:
 - Monotonic `seq` (`1, 2, ...`) assigned exclusively by a single serialized writer task.
 - `prev_hash = "0".repeat(64)` for `seq == 1`, and previous `entry_hash` thereafter.
-- `entry_hash = SHA-256(prev_hash + ":" + raw_payload_json_bytes)`. Production `verify_audit_chain` hashes the exact persisted JSON slice (`Box<serde_json::value::RawValue>`) rather than re-serializing a Rust struct, ensuring forward/backward compatibility as telemetry fields evolve.
+- `entry_hash = SHA-256("{seq}:{prev_hash}:{raw_payload_json_bytes}")` (authenticating `seq`, `prev_hash`, and exact payload bytes). Production `verify_audit_chain` deserializes `AuditEnvelope<Box<serde_json::value::RawValue>>` and hashes the exact persisted JSON slice rather than re-serializing a Rust struct, ensuring forward/backward compatibility as telemetry fields evolve.
 
 ### 6.2 `OwnedPermit` Fail-Closed Contract, Writer `EIO` Kill & Platform `sync_data()` Semantics
 Reserving a `tokio::sync::mpsc::OwnedPermit` at Stage 2 *before* policy/upstream handling provides bounded backpressure and non-blocking stream finalization, with an explicit fail-closed durability contract:

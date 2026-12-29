@@ -15,10 +15,10 @@ pub mod traits;
 pub mod usage;
 
 pub use audit::{
-    AuditEnvelope, AuditEvent, AuditEventKind, AutonomousAccountingSource, BudgetSummary,
-    DnsSummary, Durability, FrictionSummary, HttpRequestAudit, IntegritySummary, LlmSummary,
-    PhaseTimings, SUMMARY_SCHEMA_VERSION, SessionSummary, SessionTimestamps, SessionTimingSummary,
-    TerminationReason, TrafficClassSummary, TurnTransitionKind,
+    AuditEnvelope, AuditEvent, AuditEventKind, AutonomousAccountingSource, BudgetBreach,
+    BudgetSummary, DnsSummary, Durability, FrictionSummary, HttpRequestAudit, IntegritySummary,
+    LlmSummary, PhaseTimings, SUMMARY_SCHEMA_VERSION, SessionSummary, SessionTimestamps,
+    SessionTimingSummary, TerminationReason, TrafficClassSummary, TurnTransitionKind,
 };
 pub use error::{AuditError, CoreError, CredentialError, PolicyError, RuntimeError};
 pub use id::{

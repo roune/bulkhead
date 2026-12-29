@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{PolicyIdentity, RunId, SessionId, Sha256Digest};
 use crate::request::{
-    BudgetDimension, Decision, DecisionReason, EndpointRole, HttpMethod, RevocationReason,
-    TrafficClass, TransportMode,
+    BudgetDimension, BudgetScope, Decision, DecisionReason, EndpointRole, HttpMethod,
+    RevocationReason, TrafficClass, TransportMode,
 };
 use crate::secret::CredentialSlot;
 use crate::traits::SandboxExit;
@@ -201,6 +201,9 @@ pub struct HttpRequestAudit {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEventKind {
     /// Genesis event written before launching the sandbox (`DiskBarrier`).
+    ///
+    /// Carries all session-level metadata needed to reconstruct `summary.json`
+    /// losslessly from `audit.jsonl` after an unexpected host crash (RFC-006 §7.1).
     SessionStarted {
         /// Active policy identity and canonical digests.
         policy: PolicyIdentity,
@@ -208,6 +211,17 @@ pub enum AuditEventKind {
         runtime: String,
         /// Optional agent harness identifier (e.g., `"claude"`, `"codex"`).
         harness: Option<String>,
+        /// Autonomous-minute accounting mode for this session.
+        autonomous_accounting_source: AutonomousAccountingSource,
+        /// Optional experiment identifier for controlled comparisons.
+        #[serde(default)]
+        experiment_id: Option<String>,
+        /// Optional experiment arm label.
+        #[serde(default)]
+        experiment_arm: Option<String>,
+        /// Deterministic user-supplied session tags (`--session-tag k=v`).
+        #[serde(default)]
+        tags: BTreeMap<String, String>,
     },
     /// Completed, denied, budget-rejected, or tripwired L7 request.
     HttpRequest(Box<HttpRequestAudit>),
@@ -312,6 +326,14 @@ pub struct AuditEnvelope<P = AuditEvent> {
     pub entry_hash: Sha256Digest,
     /// Structured audit event payload (or raw JSON slice during verification).
     pub payload: P,
+}
+
+impl<P> AuditEnvelope<P> {
+    /// Formats this envelope's canonical hash-preimage prefix `"{seq}:{prev_hash}:"`.
+    #[must_use]
+    pub fn preimage_prefix(&self) -> String {
+        AuditEnvelope::hash_preimage_prefix(self.seq, &self.prev_hash)
+    }
 }
 
 impl AuditEnvelope<AuditEvent> {
@@ -441,19 +463,34 @@ impl FrictionSummary {
     }
 }
 
+/// Specific `(scope, dimension)` budget limit that breached or would have
+/// breached during a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BudgetBreach {
+    /// Budget scope (`global` or a specific [`TrafficClass`]).
+    pub scope: BudgetScope,
+    /// Specific budget dimension (`calls`, `input_tokens`, `autonomous_minutes`, etc.).
+    pub dimension: BudgetDimension,
+}
+
 /// Budget state and breach summary embedded in `summary.json` (RFC-006 §8.1).
+///
+/// Integer counters in `configured` and `remaining` use exact base units keyed
+/// by `"<scope>.<unit>"` (e.g., `"llm.calls"`, `"llm.input_tokens"`,
+/// `"scm.egress_bytes"`, `"global.autonomous_ms"` in milliseconds so fractional
+/// `max_autonomous_minutes` caps never truncate).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSummary {
-    /// Configured budget caps keyed by `"<scope>.<dimension>"`.
+    /// Configured budget caps keyed by `"<scope>.<unit>"` (duration in ms).
     pub configured: BTreeMap<String, u64>,
-    /// Remaining budget headroom at session end keyed by `"<scope>.<dimension>"`.
+    /// Remaining budget headroom at session end keyed by `"<scope>.<unit>"` (duration in ms).
     pub remaining: BTreeMap<String, u64>,
     /// Bounded in-flight token overshoot under `token_enforcement = "next_request"`.
     pub token_overshoot: u64,
-    /// Budget dimensions breached in `enforce` mode.
-    pub breached_dimensions: Vec<BudgetDimension>,
-    /// Budget dimensions that would have breached in `audit` mode.
-    pub would_breach_dimensions: Vec<BudgetDimension>,
+    /// Scoped budget limits breached in `enforce` mode.
+    pub breached: Vec<BudgetBreach>,
+    /// Scoped budget limits that would have breached in `audit` mode.
+    pub would_breach: Vec<BudgetBreach>,
 }
 
 /// DNS gate activity summary embedded in `summary.json` (RFC-006 §8.1).
@@ -527,7 +564,7 @@ pub struct SessionSummary {
 mod tests {
     use super::*;
     use crate::id::{PolicyDigests, PolicyId, PolicyMode, PolicyVersion};
-    use crate::request::{BudgetScope, ExhaustionMode, TripwireKind};
+    use crate::request::{ExhaustionMode, TripwireKind};
     use crate::usage::UsageExtractionStatus;
 
     fn sample_event(durability: Durability, kind: AuditEventKind) -> AuditEvent {
@@ -718,6 +755,10 @@ mod tests {
             serde_json::from_str(&raw_json).unwrap();
         assert_eq!(raw_env.seq, 2);
         assert_eq!(raw_env.prev_hash, http_env.prev_hash);
+        assert_eq!(
+            raw_env.preimage_prefix(),
+            format!("2:{}:", http_env.prev_hash)
+        );
         assert!(raw_env.payload.get().contains("\"http_request\""));
         assert!(raw_env.payload.get().contains("\"upstream_completed\""));
     }
@@ -747,6 +788,10 @@ mod tests {
                     policy: policy.clone(),
                     runtime: "nono".to_owned(),
                     harness: Some("claude".to_owned()),
+                    autonomous_accounting_source: AutonomousAccountingSource::HeadlessWall,
+                    experiment_id: Some("exp-ro-scm".to_owned()),
+                    experiment_arm: Some("candidate".to_owned()),
+                    tags: BTreeMap::from([("team".to_owned(), "platform".to_owned())]),
                 },
             ),
         };
@@ -804,7 +849,22 @@ mod tests {
             },
             traffic_classes: traffic,
             friction: FrictionSummary::default(),
-            budgets: BudgetSummary::default(),
+            budgets: BudgetSummary {
+                configured: BTreeMap::from([
+                    ("global.autonomous_ms".to_owned(), 30_000),
+                    ("scm.calls".to_owned(), 25),
+                ]),
+                remaining: BTreeMap::from([
+                    ("global.autonomous_ms".to_owned(), 12_500),
+                    ("scm.calls".to_owned(), 0),
+                ]),
+                token_overshoot: 0,
+                breached: vec![BudgetBreach {
+                    scope: BudgetScope::Class(TrafficClass::Scm),
+                    dimension: BudgetDimension::Calls,
+                }],
+                would_breach: Vec::new(),
+            },
             dns: DnsSummary::default(),
             integrity: IntegritySummary {
                 audit_events: 23,

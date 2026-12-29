@@ -85,13 +85,25 @@ pub struct SecretValue {
     inner: SecretString,
 }
 
+impl ZeroizeOnDrop for SecretValue {}
+
 impl SecretValue {
     /// Wraps a raw secret string in zeroizing storage.
+    ///
+    /// Copies into an exact-capacity boxed slice and zeroizes `raw` when
+    /// `raw.capacity() > raw.len()`, preventing `String::into_boxed_str()` from
+    /// shrinking and freeing an unzeroized over-allocated heap buffer.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Self {
-        Self {
-            inner: SecretString::from(raw.into()),
-        }
+        let mut raw = raw.into();
+        let inner = if raw.capacity() > raw.len() {
+            let boxed = Box::<str>::from(raw.as_str());
+            raw.zeroize();
+            SecretString::from(boxed)
+        } else {
+            SecretString::from(raw)
+        };
+        Self { inner }
     }
 
     /// Wraps an existing [`secrecy::SecretString`].
@@ -159,6 +171,8 @@ pub struct PlaceholderToken {
     session_id: SessionId,
     inner: SecretString,
 }
+
+impl ZeroizeOnDrop for PlaceholderToken {}
 
 impl PlaceholderToken {
     /// Mints a valid placeholder token from a [`SessionId`] and 128 bits of
@@ -271,8 +285,14 @@ mod tests {
 
     #[test]
     fn secret_value_redacts_debug_and_display() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SecretValue>();
+        assert_zeroize_on_drop::<PlaceholderToken>();
+
         let raw = "sk-ant-live-super-secret-value-9999";
-        let secret = SecretValue::new(raw);
+        let mut oversized = String::with_capacity(256);
+        oversized.push_str(raw);
+        let secret = SecretValue::new(oversized);
 
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");

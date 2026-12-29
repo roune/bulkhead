@@ -61,6 +61,10 @@ pub struct RuntimeSpec {
     pub audit_state_dir: PathBuf,
     /// Non-secret scrubbed environment variables injected into the sandbox
     /// (e.g., `TERM`, `LANG`, `SSL_CERT_FILE`, `NODE_USE_ENV_PROXY`).
+    ///
+    /// Keys in `env` and `secret_env` must be disjoint; [`Runtime::spawn`]
+    /// implementations should fail closed with [`RuntimeError::InvalidSpec`] if
+    /// the same key appears in both maps.
     pub env: BTreeMap<String, String>,
     /// Zeroizing secret environment variables injected into the sandbox
     /// (e.g., session `bk_ph_v1_*` placeholders and loopback `HTTPS_PROXY`
@@ -364,7 +368,11 @@ mod tests {
         ) -> BoxFuture<'_, Result<ResolvedCredential, CredentialError>> {
             Box::pin(async move {
                 if !req.source_uri.starts_with("env://") {
-                    return Err(CredentialError::UnsupportedScheme(req.source_uri));
+                    let scheme = req
+                        .source_uri
+                        .split_once("://")
+                        .map_or("<missing>", |(s, _)| s);
+                    return Err(CredentialError::UnsupportedScheme(scheme.to_owned()));
                 }
                 Ok(ResolvedCredential {
                     slot: req.slot,
