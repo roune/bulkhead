@@ -254,20 +254,24 @@ pub fn is_metadata_host(raw_host: &str) -> bool {
     false
 }
 
-/// Returns `true` if `ip` is a loopback address (including IPv4-mapped/embedded
-/// loopback).
+/// Returns `true` if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or
+/// standard dual-stack IPv4-mapped `::ffff:127.0.0.0/104`).
+///
+/// Off-host transition/translation IPv6 prefixes (6to4, NAT64, SIIT, Teredo,
+/// deprecated IPv4-compatible) are intentionally **not** treated as loopback.
 #[must_use]
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || extract_embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback())
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
 }
 
 /// Returns `true` if a canonicalized host string refers to loopback
-/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-embedded loopback).
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or dual-stack IPv4-mapped
+/// loopback `::ffff:127.0.0.0/104`).
 #[must_use]
 pub fn is_loopback_host(canonical_host: &str) -> bool {
     let h = canonical_host
@@ -283,8 +287,9 @@ pub fn is_loopback_host(canonical_host: &str) -> bool {
 
 /// Validates an IP address against RFC-006 §3.2 safety floors (cloud metadata,
 /// `0.0.0.0/8`, link-local, unspecified, broadcast, multicast, CGNAT, reserved/
-/// benchmarking/documentation ranges, site-local, local NAT64, and—unless
-/// `allow_loopback`—loopback, RFC1918, and IPv6 ULA).
+/// benchmarking/documentation ranges, site-local, local NAT64, 6to4, Teredo,
+/// SIIT, IPv4-compatible, and—unless `allow_loopback`—loopback, RFC1918, and
+/// IPv6 ULA).
 pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), PolicyError> {
     if is_metadata_ip(ip) {
         return Err(PolicyError::SafetyFloorViolation {
@@ -293,11 +298,12 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
         });
     }
 
-    let check_v4 = |v4: Ipv4Addr| -> Result<(), PolicyError> {
+    let check_v4 = |v4: Ipv4Addr, allow_local: bool| -> Result<(), PolicyError> {
         let octets = v4.octets();
         let is_this_network = octets[0] == 0;
         let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
         let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+        let is_6to4_relay_anycast = octets[0] == 192 && octets[1] == 88 && octets[2] == 99;
         let is_documentation = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
             || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
             || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
@@ -311,6 +317,7 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
             || v4.is_multicast()
             || is_cgnat
             || is_ietf_protocol
+            || is_6to4_relay_anycast
             || is_documentation
             || is_benchmarking
             || is_reserved_future
@@ -320,7 +327,7 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
                 detail: format!("non-public IPv4 address '{v4}' is blocked"),
             });
         }
-        if v4.is_loopback() && !allow_loopback {
+        if v4.is_loopback() && !allow_local {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.loopback".to_owned(),
                 detail: format!(
@@ -328,7 +335,7 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
                 ),
             });
         }
-        if v4.is_private() && !allow_loopback {
+        if v4.is_private() && !allow_local {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.private-ip".to_owned(),
                 detail: format!("private RFC1918 address '{v4}' is blocked"),
@@ -338,24 +345,28 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
     };
 
     match ip {
-        IpAddr::V4(v4) => check_v4(v4),
+        IpAddr::V4(v4) => check_v4(v4, allow_loopback),
         IpAddr::V6(v6) => {
-            if let Some(v4) = extract_embedded_ipv4(v6) {
-                check_v4(v4)?;
-            }
             let segs = v6.segments();
             let seg0 = segs[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
             let is_site_local = (seg0 & 0xffc0) == 0xfec0;
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_well_known_nat64 = segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
             let is_local_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
             let is_siit_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
             let is_ipv4_compatible =
                 segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1);
+            let is_reserved_zero = (seg0 & 0xff00) == 0
+                && !v6.is_loopback()
+                && v6.to_ipv4_mapped().is_none()
+                && !is_well_known_nat64;
             let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
             let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
             let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
-            let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_documentation = (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000);
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || is_link_local
@@ -363,15 +374,26 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
                 || is_local_nat64
                 || is_siit_translated
                 || is_ipv4_compatible
+                || is_reserved_zero
                 || is_discard
                 || is_benchmarking
                 || is_teredo
+                || is_6to4
                 || is_documentation
             {
                 return Err(PolicyError::SafetyFloorViolation {
                     rule: "safety-floor.ip-range".to_owned(),
                     detail: format!("non-public IPv6 address '{v6}' is blocked"),
                 });
+            }
+            // Only standard dual-stack IPv4-mapped addresses (`::ffff:a.b.c.d`)
+            // inherit `allow_loopback`; off-host translation prefixes (well-known
+            // NAT64 `64:ff9b::/96`) must NEVER represent loopback or private IPv4
+            // targets (RFC 6052 §3.1).
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                check_v4(v4, allow_loopback)?;
+            } else if let Some(v4) = extract_embedded_ipv4(v6) {
+                check_v4(v4, false)?;
             }
             if v6.is_loopback() && !allow_loopback {
                 return Err(PolicyError::SafetyFloorViolation {

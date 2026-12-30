@@ -12,8 +12,8 @@ use bulkhead_core::{
 };
 use bulkhead_policy::{
     BudgetCheckRequest, BudgetOutcome, CompiledPolicy, PolicyConfig, canonicalize_request_host,
-    is_loopback_host, is_metadata_host, normalize_and_validate_request_path,
-    validate_and_canonicalize_policy_host, validate_ip_safety_floor,
+    is_loopback_host, is_loopback_ip, is_metadata_host, normalize_and_validate_request_path,
+    parse_and_validate_origin, validate_and_canonicalize_policy_host, validate_ip_safety_floor,
     validate_runtime_path_disjointness, validate_runtime_sandbox_extra_path,
 };
 
@@ -1196,11 +1196,18 @@ fn runtime_path_validators_catch_symlink_dotdot_dangling_symlinks_loops_and_home
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDirGuard(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/bulkhead-policy-r2-symlinks-{}",
             std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        )));
+        let base = &guard.0;
+        let _ = std::fs::remove_dir_all(base);
 
         // 1. Symlink + `..` escape into `$HOME/.ssh/new_key` (nonexistent leaf)
         let fake_home = base.join("custom_home");
@@ -1265,8 +1272,6 @@ fn runtime_path_validators_catch_symlink_dotdot_dangling_symlinks_loops_and_home
             Err(PolicyError::SafetyFloorViolation { ref detail, .. })
                 if detail.contains("symlink loop")
         ));
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -1593,4 +1598,83 @@ otel_endpoint = "https://otel.example.com/v1/../traces"
         )
         .is_err()
     );
+}
+
+// ===========================================================================
+// Round 4 Review Regression Tests (BLOCKER-1 & Non-Blocking #1)
+// ===========================================================================
+
+#[test]
+fn off_host_6to4_and_nat64_are_never_treated_as_loopback_or_allowed_plaintext_http() {
+    // True loopback addresses remain recognized as loopback.
+    for true_lo in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        let ip = IpAddr::from_str(true_lo).unwrap();
+        assert!(is_loopback_ip(ip), "expected true loopback: {true_lo}");
+        assert!(is_loopback_host(true_lo));
+    }
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("sub.localhost"));
+    assert!(parse_and_validate_origin("http://127.0.0.1:8080", true).is_ok());
+    assert!(parse_and_validate_origin("http://[::1]:8080", true).is_ok());
+    assert!(parse_and_validate_origin("http://[::ffff:127.0.0.1]:8080", true).is_ok());
+
+    // Off-host transition/translation IPv6 prefixes embedding 127.0.0.1 must NEVER
+    // be classified as loopback!
+    for not_lo in [
+        "2002:7f00:1::1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "::127.0.0.1",
+        "2001:0::80ff:fffe", // Teredo embedding 127.0.0.1 (0x7f00 ^ 0xffff = 0x80ff, 0x0001 ^ 0xffff = 0xfffe)
+    ] {
+        let ip = IpAddr::from_str(not_lo).unwrap();
+        assert!(
+            !is_loopback_ip(ip),
+            "off-host transition IP '{not_lo}' must not be treated as loopback"
+        );
+        assert!(!is_loopback_host(not_lo));
+        assert!(
+            matches!(
+                parse_and_validate_origin(&format!("http://[{not_lo}]"), true),
+                Err(PolicyError::SafetyFloorViolation { .. })
+            ),
+            "plaintext http:// to '{not_lo}' must fail safety floor even with allow_loopback=true"
+        );
+    }
+
+    // NAT64/6to4 embedding loopback/RFC1918 and deprecated 6to4 + additional IANA
+    // non-globally-reachable ranges are always rejected even with allow_loopback=true.
+    for blocked in [
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "2002:7f00:1::1",
+        "2002:0a00:1::1",
+        "2002:0101:0101::1",
+        "0:1::1",
+        "3fff::1",
+        "192.88.99.1",
+    ] {
+        let ip = IpAddr::from_str(blocked).unwrap();
+        assert!(
+            matches!(
+                validate_ip_safety_floor(ip, false),
+                Err(PolicyError::SafetyFloorViolation { .. })
+            ),
+            "'{blocked}' must be blocked (allow_loopback=false)"
+        );
+        assert!(
+            matches!(
+                validate_ip_safety_floor(ip, true),
+                Err(PolicyError::SafetyFloorViolation { .. })
+            ),
+            "'{blocked}' must be blocked (allow_loopback=true)"
+        );
+    }
+
+    // Well-known NAT64 with a public IPv4 (`64:ff9b::1.1.1.1`) still passes HTTPS/public floor.
+    let nat64_pub = IpAddr::from_str("64:ff9b::1.1.1.1").unwrap();
+    assert!(validate_ip_safety_floor(nat64_pub, false).is_ok());
+    assert!(parse_and_validate_origin("https://[64:ff9b::1.1.1.1]", false).is_ok());
+    assert!(parse_and_validate_origin("http://[64:ff9b::1.1.1.1]", true).is_err());
 }
