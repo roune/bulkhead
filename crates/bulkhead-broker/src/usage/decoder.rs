@@ -24,13 +24,12 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use brotli::writer::{DecompressorWriterCustomAlloc, StandardAlloc};
-use brotli::{Allocator, SliceWrapper};
-use brotli_decompressor::BrotliDecoderParameter;
+use brotli_decompressor::writer::{DecompressorWriterCustomAlloc, StandardAlloc};
+use brotli_decompressor::{Allocator, BrotliDecoderParameter, SliceWrapper};
 use bulkhead_core::{LlmUsageTap, TokenUsage, UsageExtractionStatus};
 use flate2::write::{MultiGzDecoder, ZlibDecoder};
 
-use super::limits::{MAX_DECOMPRESSED_TAP_BYTES, UsageTapLimits};
+use super::limits::UsageTapLimits;
 
 /// Maximum input slice fed per decoder step so decompression bombs buried at
 /// the front of a large incoming wire chunk trip the ratio guard early.
@@ -39,6 +38,9 @@ const INPUT_FEED_SLICE_BYTES: usize = 4 * 1024;
 /// Maximum bytes accepted while parsing a single gzip member header (preventing
 /// oversized `FEXTRA`/`FNAME`/`FCOMMENT` headers before decompression starts).
 const MAX_GZIP_HEADER_BYTES: usize = 32 * 1024;
+
+/// Maximum standard RFC 7932 Brotli sliding window size (`2^24 = 16 MiB`).
+const MAX_RFC7932_BROTLI_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
 /// Slack added to the Brotli single-allocation cap to accommodate Brotli's
 /// ring-buffer allocation tail slack (`~566 B`) and small metadata buffers.
@@ -123,12 +125,18 @@ struct BoundedBrotliAlloc {
 }
 
 impl BoundedBrotliAlloc {
-    fn new(limits: UsageTapLimits, tripped: Arc<AtomicBool>) -> Self {
-        let scratch = limits.decode_scratch_bytes.max(1);
-        let max_single_alloc = limits
+    fn compute_max_single_alloc(limits: UsageTapLimits) -> usize {
+        // Under the default 8 MiB cap this stays 8 MiB + 64 KiB (blocking 16 MiB
+        // WBITS=24 bombs); if policy explicitly raises max_decompressed_tap_bytes
+        // to 16..=64 MiB, standard RFC 7932 windows up to 16 MiB are allowed.
+        limits
             .max_decompressed_tap_bytes
-            .min(MAX_DECOMPRESSED_TAP_BYTES)
-            .saturating_add(BROTLI_ALLOC_SLACK_BYTES);
+            .min(MAX_RFC7932_BROTLI_WINDOW_BYTES)
+            .saturating_add(BROTLI_ALLOC_SLACK_BYTES)
+    }
+
+    fn new(limits: UsageTapLimits, scratch: usize, tripped: Arc<AtomicBool>) -> Self {
+        let max_single_alloc = Self::compute_max_single_alloc(limits);
         // Allow transient 2x peak while Brotli copies from an old ring buffer
         // to a doubled ring buffer before freeing the old allocation.
         let max_live_bytes = max_single_alloc.saturating_mul(2).saturating_add(scratch);
@@ -178,9 +186,13 @@ fn new_bounded_brotli(
     sink: BoundedTapSink,
     limits: UsageTapLimits,
 ) -> (BoundedBrotliDecompressor, Arc<AtomicBool>) {
-    let scratch = limits.decode_scratch_bytes.max(1);
+    let max_single_alloc = BoundedBrotliAlloc::compute_max_single_alloc(limits);
+    // Always clamp scratch within `1..=max_single_alloc` so `output_buf` can
+    // never fail allocation into a 0-byte slice (which would cause
+    // `DecompressorWriterCustomIo` to spin on `NeedsMoreOutput` with `avail_out == 0`).
+    let scratch = limits.decode_scratch_bytes.clamp(1, max_single_alloc);
     let tripped = Arc::new(AtomicBool::new(false));
-    let mut alloc_u8 = BoundedBrotliAlloc::new(limits, Arc::clone(&tripped));
+    let mut alloc_u8 = BoundedBrotliAlloc::new(limits, scratch, Arc::clone(&tripped));
     let output_buf = alloc_u8.alloc_cell(scratch);
     let mut decoder = DecompressorWriterCustomAlloc::new(
         sink,
@@ -590,9 +602,10 @@ impl BoundedStreamDecoder {
         };
 
         let mut usage = finalize_taken_tap(tap, false);
-        usage.status = status;
-        if usage.validate().is_err() {
+        if status == UsageExtractionStatus::ParseError || usage.validate().is_err() {
             usage = TokenUsage::empty(status, usage.model_id);
+        } else {
+            usage.status = status;
         }
         self.latched_status = Some(status);
         // Replace `inner` immediately so decompressor windows/buffers are freed now.

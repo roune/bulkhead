@@ -973,3 +973,92 @@ fn non_2xx_and_none_format_skip_decompression_completely() {
         TokenUsage::empty(UsageExtractionStatus::MissingUpstreamUsage, None)
     );
 }
+
+#[test]
+fn brotli_decode_scratch_larger_than_decompressed_cap_terminates_cleanly() {
+    // Regression test: decode_scratch_bytes > max_decompressed_tap_bytes must
+    // clamp cleanly so Brotli output_buffer is never 0-length (which would hang).
+    let mut limits = UsageTapLimits::with_decompressed_cap(256 * 1024).unwrap();
+    limits.decode_scratch_bytes = 512 * 1024;
+    assert!(limits.validate().is_ok());
+
+    let payload = br#"{"model":"claude-sonnet-4-5","usage":{"input_tokens":42,"output_tokens":7}}"#;
+    let wire = brotli_compress(payload);
+    let extractor = AnthropicUsageExtractor::with_limits(limits);
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("application/json"),
+        content_encoding: Some("br"),
+        request_path: "/v1/messages",
+    };
+
+    let (usage, wire_seen, _) =
+        run_tee_parity_with_limits(&extractor, &meta, limits, &wire, 11, true);
+    assert_eq!(wire_seen, wire.len() as u64);
+    assert_eq!(usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(usage.input_tokens, 42);
+    assert_eq!(usage.output_tokens, 7);
+}
+
+#[test]
+fn gemini_sse_oversized_intermediate_vs_final_chunk_status() {
+    let extractor = GeminiUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+    };
+    let big = "Q".repeat(600 * 1024);
+
+    // Case A: oversized intermediate chunk followed by a later chunk with fresh
+    // cumulative usageMetadata -> resync succeeds cleanly (`Ok` with final totals).
+    let resync_ok_sse = format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{big}\"}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":400,\"candidatesTokenCount\":1000}}}}\n\n\
+         data: {{\"modelVersion\":\"gemini-2.5-pro-001\",\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"done\"}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":400,\"candidatesTokenCount\":1050,\"thoughtsTokenCount\":50}}}}\n\n"
+    );
+    let (ok_usage, _, _) = run_tee_parity(&extractor, &meta, resync_ok_sse.as_bytes(), 8192, true);
+    assert_eq!(ok_usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(ok_usage.input_tokens, 400);
+    assert_eq!(ok_usage.output_tokens, 1100);
+    assert_eq!(ok_usage.reasoning_tokens, 50);
+    assert_eq!(ok_usage.model_id.as_deref(), Some("gemini-2.5-pro-001"));
+
+    // Case B: valid chunk 1 followed by oversized (>512 KiB) final chunk -> must
+    // NOT report stale counts as `Ok`; reports `TapLimitExceeded` with partial counts.
+    let stale_final_sse = format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"part 1\"}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":400,\"candidatesTokenCount\":10}}}}\n\n\
+         data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{big}\"}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":400,\"candidatesTokenCount\":150000}}}}\n\n"
+    );
+    let (cap_usage, _, _) =
+        run_tee_parity(&extractor, &meta, stale_final_sse.as_bytes(), 8192, true);
+    assert_eq!(cap_usage.status, UsageExtractionStatus::TapLimitExceeded);
+    assert_eq!(cap_usage.input_tokens, 400);
+    assert_eq!(cap_usage.output_tokens, 10);
+    assert_eq!(cap_usage.model_id.as_deref(), Some("gemini-2.5-pro"));
+}
+
+#[test]
+fn corrupt_gzip_crc_zeros_partial_tokens_on_parse_error() {
+    let sse = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":500,\"output_tokens\":1}}}\n\n\
+               data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":88}}\n\n\
+               data: {\"type\":\"message_stop\"}\n\n";
+    let mut bad_gz = gzip_compress(sse.as_bytes());
+    // Flip a bit in the gzip CRC32 trailer so decompression decodes the events
+    // but trailer verification fails at finish().
+    let crc_idx = bad_gz.len() - 6;
+    bad_gz[crc_idx] ^= 0xff;
+
+    let extractor = AnthropicUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: Some("gzip"),
+        request_path: "/v1/messages",
+    };
+    let (usage, _, _) = run_tee_parity(&extractor, &meta, &bad_gz, 19, true);
+    assert_eq!(usage.status, UsageExtractionStatus::ParseError);
+    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.model_id.as_deref(), Some("claude-sonnet-4-5"));
+}

@@ -8,13 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-brotli.workspace = true
 brotli-decompressor.workspace = true
 bulkhead-core = { path = "../bulkhead-core" }
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+brotli.workspace = true
 
 [lints]
 workspace = true

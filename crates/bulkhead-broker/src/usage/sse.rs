@@ -57,8 +57,9 @@ impl SseParser {
     }
 
     /// Feeds raw decompressed bytes into the SSE framer, invoking `on_event`
-    /// with the raw UTF-8/byte `data` payload of each completed SSE event.
-    pub(crate) fn push(&mut self, mut bytes: &[u8], on_event: &mut impl FnMut(&[u8])) {
+    /// with `(data_payload, oversized_events_skipped_so_far)` for each
+    /// completed SSE event.
+    pub(crate) fn push(&mut self, mut bytes: &[u8], on_event: &mut impl FnMut(&[u8], u64)) {
         if bytes.is_empty() {
             return;
         }
@@ -98,7 +99,7 @@ impl SseParser {
         self.push_after_bom(bytes, on_event);
     }
 
-    fn push_after_bom(&mut self, mut bytes: &[u8], on_event: &mut impl FnMut(&[u8])) {
+    fn push_after_bom(&mut self, mut bytes: &[u8], on_event: &mut impl FnMut(&[u8], u64)) {
         while !bytes.is_empty() {
             if self.pending_lf {
                 self.pending_lf = false;
@@ -168,7 +169,7 @@ impl SseParser {
     /// unterminated partial lines/events are discarded rather than dispatched
     /// as truncated JSON so prior partial usage is not overwritten by a
     /// spurious parse error.
-    pub(crate) fn finish(&mut self, stream_completed: bool, on_event: &mut impl FnMut(&[u8])) {
+    pub(crate) fn finish(&mut self, stream_completed: bool, on_event: &mut impl FnMut(&[u8], u64)) {
         if !stream_completed {
             self.line_buf.clear();
             self.data_buf.clear();
@@ -201,19 +202,20 @@ impl SseParser {
             .first()
             .copied()
             .or_else(|| incoming_segment.first().copied());
-        // Oversized comment lines (`:...`) do not taint an in-progress event;
-        // oversized field lines (`data:...`) taint only the current event until
-        // the next blank-line event boundary.
+        // Oversized comment lines (`:...`) cannot carry JSON usage and do not
+        // taint an in-progress event or stream status; oversized field lines
+        // (`data:...`) taint the current event until the next blank-line
+        // boundary and increment the skipped-event counter.
         if first_byte != Some(b':') {
             self.skip_current_event = true;
             self.data_buf.clear();
             self.has_data = false;
+            self.oversized_lines_skipped = self.oversized_lines_skipped.saturating_add(1);
         }
         self.line_buf.clear();
-        self.oversized_lines_skipped = self.oversized_lines_skipped.saturating_add(1);
     }
 
-    fn process_line(&mut self, line: &[u8], on_event: &mut impl FnMut(&[u8])) {
+    fn process_line(&mut self, line: &[u8], on_event: &mut impl FnMut(&[u8], u64)) {
         if line.is_empty() {
             self.dispatch_event(on_event);
             return;
@@ -260,7 +262,7 @@ impl SseParser {
         // extractors dispatch on JSON `data.type` per RFC-006 §5.2.
     }
 
-    fn dispatch_event(&mut self, on_event: &mut impl FnMut(&[u8])) {
+    fn dispatch_event(&mut self, on_event: &mut impl FnMut(&[u8], u64)) {
         if self.skip_current_event {
             self.skip_current_event = false;
             self.data_buf.clear();
@@ -270,7 +272,7 @@ impl SseParser {
         if self.has_data {
             let payload = std::mem::take(&mut self.data_buf);
             self.has_data = false;
-            on_event(&payload);
+            on_event(&payload, self.oversized_lines_skipped);
             self.data_buf = payload;
             self.data_buf.clear();
         }
@@ -287,11 +289,11 @@ mod tests {
         let mut events = Vec::new();
         let mut parser = SseParser::default();
         for b in stream.as_bytes() {
-            parser.push(std::slice::from_ref(b), &mut |ev| {
+            parser.push(std::slice::from_ref(b), &mut |ev, _| {
                 events.push(String::from_utf8(ev.to_vec()).unwrap());
             });
         }
-        parser.finish(true, &mut |ev| {
+        parser.finish(true, &mut |ev, _| {
             events.push(String::from_utf8(ev.to_vec()).unwrap());
         });
 
@@ -309,16 +311,35 @@ mod tests {
         );
         // Split across small chunks to exercise streaming skip_until_newline.
         for chunk in big.as_bytes().chunks(13) {
-            parser.push(chunk, &mut |ev| {
-                events.push(String::from_utf8(ev.to_vec()).unwrap());
+            parser.push(chunk, &mut |ev, skipped| {
+                events.push((String::from_utf8(ev.to_vec()).unwrap(), skipped));
             });
         }
-        parser.finish(true, &mut |ev| {
-            events.push(String::from_utf8(ev.to_vec()).unwrap());
+        parser.finish(true, &mut |ev, skipped| {
+            events.push((String::from_utf8(ev.to_vec()).unwrap(), skipped));
         });
 
         assert_eq!(parser.oversized_lines_skipped(), 1);
-        assert_eq!(events, vec!["{\"usage\":42}"]);
+        assert_eq!(events, vec![("{\"usage\":42}".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn oversized_comment_does_not_increment_skipped_events() {
+        let mut parser = SseParser::new(32);
+        let mut events = Vec::new();
+
+        let stream = format!(": {}\ndata: {{\"ok\":true}}\n\n", "c".repeat(120));
+        for chunk in stream.as_bytes().chunks(7) {
+            parser.push(chunk, &mut |ev, skipped| {
+                events.push((String::from_utf8(ev.to_vec()).unwrap(), skipped));
+            });
+        }
+        parser.finish(true, &mut |ev, skipped| {
+            events.push((String::from_utf8(ev.to_vec()).unwrap(), skipped));
+        });
+
+        assert_eq!(parser.oversized_lines_skipped(), 0);
+        assert_eq!(events, vec![("{\"ok\":true}".to_owned(), 0)]);
     }
 
     #[test]
@@ -327,10 +348,10 @@ mod tests {
         let mut events = Vec::new();
 
         let stream = b"data: 0123456789abcdef\ndata: 0123456789abcdef0123\n\ndata: ok\n\n";
-        parser.push(stream, &mut |ev| {
+        parser.push(stream, &mut |ev, _| {
             events.push(String::from_utf8(ev.to_vec()).unwrap());
         });
-        parser.finish(true, &mut |ev| {
+        parser.finish(true, &mut |ev, _| {
             events.push(String::from_utf8(ev.to_vec()).unwrap());
         });
 
@@ -343,10 +364,10 @@ mod tests {
         let mut parser = SseParser::default();
         let mut events = Vec::new();
 
-        parser.push(b"data: {\"a\":1}\n\ndata: {\"b\":", &mut |ev| {
+        parser.push(b"data: {\"a\":1}\n\ndata: {\"b\":", &mut |ev, _| {
             events.push(String::from_utf8(ev.to_vec()).unwrap());
         });
-        parser.finish(false, &mut |ev| {
+        parser.finish(false, &mut |ev, _| {
             events.push(String::from_utf8(ev.to_vec()).unwrap());
         });
 

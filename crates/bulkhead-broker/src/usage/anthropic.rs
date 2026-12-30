@@ -182,12 +182,13 @@ struct SseAccumulator {
     raw: RawAnthropicFields,
     seen_message_start_usage: bool,
     seen_message_delta_usage: bool,
+    oversized_at_last_delta: u64,
     seen_message_stop: bool,
     saw_parse_error: bool,
 }
 
 impl SseAccumulator {
-    fn handle_event(&mut self, payload: &[u8]) {
+    fn handle_event(&mut self, payload: &[u8], oversized_events_so_far: u64) {
         let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
@@ -228,6 +229,7 @@ impl SseAccumulator {
                         if !usage.is_empty() {
                             self.raw.merge_replace_if_present(usage);
                             self.seen_message_delta_usage = true;
+                            self.oversized_at_last_delta = oversized_events_so_far;
                         }
                     }
                 }
@@ -239,12 +241,12 @@ impl SseAccumulator {
         }
     }
 
-    fn finalize(self, stream_completed: bool, skipped_oversized_lines: bool) -> TokenUsage {
+    fn finalize(self, stream_completed: bool, final_oversized_events: u64) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         if !self.seen_message_start_usage && !self.seen_message_delta_usage {
-            let status = if skipped_oversized_lines {
+            let status = if final_oversized_events > 0 {
                 UsageExtractionStatus::TapLimitExceeded
             } else {
                 UsageExtractionStatus::MissingUpstreamUsage
@@ -253,8 +255,12 @@ impl SseAccumulator {
         }
         let status =
             if self.seen_message_delta_usage && (stream_completed || self.seen_message_stop) {
-                UsageExtractionStatus::Ok
-            } else if stream_completed && skipped_oversized_lines {
+                if final_oversized_events > self.oversized_at_last_delta {
+                    UsageExtractionStatus::TapLimitExceeded
+                } else {
+                    UsageExtractionStatus::Ok
+                }
+            } else if stream_completed && final_oversized_events > 0 {
                 // Stream completed, but an oversized SSE event was dropped and
                 // terminal `message_delta` usage was never observed.
                 UsageExtractionStatus::TapLimitExceeded
@@ -308,7 +314,9 @@ impl LlmUsageTap for AnthropicUsageTap {
             TapState::Inactive => {}
             TapState::Json { buf } => buf.push(decompressed_bytes),
             TapState::Sse { parser, acc } => {
-                parser.push(decompressed_bytes, &mut |ev| acc.handle_event(ev));
+                parser.push(decompressed_bytes, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
             }
         }
     }
@@ -349,8 +357,10 @@ impl LlmUsageTap for AnthropicUsageTap {
                 mut parser,
                 mut acc,
             } => {
-                parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                let skipped = parser.oversized_lines_skipped() > 0;
+                parser.finish(stream_completed, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
+                let skipped = parser.oversized_lines_skipped();
                 acc.finalize(stream_completed, skipped)
             }
         }

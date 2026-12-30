@@ -321,12 +321,13 @@ enum ChatTapState {
 struct ChatSseAccumulator {
     model_id: Option<String>,
     last_usage: Option<OpenAiChatRawUsage>,
+    oversized_at_last_usage: u64,
     seen_done: bool,
     saw_parse_error: bool,
 }
 
 impl ChatSseAccumulator {
-    fn handle_event(&mut self, payload: &[u8]) {
+    fn handle_event(&mut self, payload: &[u8], oversized_events_so_far: u64) {
         let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
@@ -346,23 +347,26 @@ impl ChatSseAccumulator {
         if let Some(usage) = chunk.usage {
             if !usage.is_empty() {
                 self.last_usage = Some(usage);
+                self.oversized_at_last_usage = oversized_events_so_far;
             }
         }
     }
 
-    fn finalize(self, stream_completed: bool, skipped_oversized_lines: bool) -> TokenUsage {
+    fn finalize(self, stream_completed: bool, final_oversized_events: u64) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         let Some(usage) = self.last_usage else {
-            let status = if skipped_oversized_lines {
+            let status = if final_oversized_events > 0 {
                 UsageExtractionStatus::TapLimitExceeded
             } else {
                 UsageExtractionStatus::MissingUpstreamUsage
             };
             return TokenUsage::empty(status, self.model_id);
         };
-        let status = if stream_completed || self.seen_done {
+        let status = if final_oversized_events > self.oversized_at_last_usage {
+            UsageExtractionStatus::TapLimitExceeded
+        } else if stream_completed || self.seen_done {
             UsageExtractionStatus::Ok
         } else {
             UsageExtractionStatus::Partial
@@ -414,7 +418,9 @@ impl LlmUsageTap for OpenAiChatUsageTap {
             ChatTapState::Inactive => {}
             ChatTapState::Json { buf } => buf.push(decompressed_bytes),
             ChatTapState::Sse { parser, acc } => {
-                parser.push(decompressed_bytes, &mut |ev| acc.handle_event(ev));
+                parser.push(decompressed_bytes, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
             }
         }
     }
@@ -452,8 +458,10 @@ impl LlmUsageTap for OpenAiChatUsageTap {
                 mut parser,
                 mut acc,
             } => {
-                parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                let skipped = parser.oversized_lines_skipped() > 0;
+                parser.finish(stream_completed, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
+                let skipped = parser.oversized_lines_skipped();
                 acc.finalize(stream_completed, skipped)
             }
         }
@@ -604,11 +612,12 @@ enum ResponsesTapState {
 struct ResponsesSseAccumulator {
     model_id: Option<String>,
     terminal_usage: Option<OpenAiResponsesRawUsage>,
+    oversized_at_terminal_usage: u64,
     saw_parse_error: bool,
 }
 
 impl ResponsesSseAccumulator {
-    fn handle_event(&mut self, payload: &[u8]) {
+    fn handle_event(&mut self, payload: &[u8], oversized_events_so_far: u64) {
         let trimmed = payload.trim_ascii();
         if trimmed.is_empty() || trimmed == b"[DONE]" {
             return;
@@ -640,6 +649,7 @@ impl ResponsesSseAccumulator {
                         if let Some(usage) = resp.usage {
                             if !usage.is_empty() {
                                 self.terminal_usage = Some(usage);
+                                self.oversized_at_terminal_usage = oversized_events_so_far;
                             }
                         }
                     }
@@ -648,19 +658,24 @@ impl ResponsesSseAccumulator {
         }
     }
 
-    fn finalize(self, skipped_oversized_lines: bool) -> TokenUsage {
+    fn finalize(self, final_oversized_events: u64) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         let Some(usage) = self.terminal_usage else {
-            let status = if skipped_oversized_lines {
+            let status = if final_oversized_events > 0 {
                 UsageExtractionStatus::TapLimitExceeded
             } else {
                 UsageExtractionStatus::MissingUpstreamUsage
             };
             return TokenUsage::empty(status, self.model_id);
         };
-        usage.normalize(self.model_id, UsageExtractionStatus::Ok)
+        let status = if final_oversized_events > self.oversized_at_terminal_usage {
+            UsageExtractionStatus::TapLimitExceeded
+        } else {
+            UsageExtractionStatus::Ok
+        };
+        usage.normalize(self.model_id, status)
     }
 }
 
@@ -707,7 +722,9 @@ impl LlmUsageTap for OpenAiResponsesUsageTap {
             ResponsesTapState::Inactive => {}
             ResponsesTapState::Json { buf } => buf.push(decompressed_bytes),
             ResponsesTapState::Sse { parser, acc } => {
-                parser.push(decompressed_bytes, &mut |ev| acc.handle_event(ev));
+                parser.push(decompressed_bytes, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
             }
         }
     }
@@ -745,8 +762,10 @@ impl LlmUsageTap for OpenAiResponsesUsageTap {
                 mut parser,
                 mut acc,
             } => {
-                parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                let skipped = parser.oversized_lines_skipped() > 0;
+                parser.finish(stream_completed, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
+                let skipped = parser.oversized_lines_skipped();
                 acc.finalize(skipped)
             }
         }

@@ -68,22 +68,27 @@ impl LlmUsageExtractor for GeminiUsageExtractor {
 /// Extracts `{model}` from a Gemini request path such as
 /// `/v1beta/models/gemini-2.5-pro:generateContent` or
 /// `/v1/projects/p/locations/l/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse`.
+///
+/// Matches the last `"models"` segment with a following non-empty model token
+/// so Vertex paths whose project ID is literally `"models"` resolve cleanly.
 pub(crate) fn extract_model_from_path(request_path: &str) -> Option<String> {
     let path_only = request_path
         .split(['?', '#'])
         .next()
         .unwrap_or(request_path);
-    let mut segments = path_only.split('/').filter(|s| !s.is_empty());
+    let mut segments = path_only.split('/').filter(|s| !s.is_empty()).peekable();
+    let mut matched = None;
     while let Some(seg) = segments.next() {
         if seg == "models" {
-            let model_action = segments.next()?;
-            let model = model_action.split(':').next()?.trim();
-            if !model.is_empty() {
-                return Some(model.to_owned());
+            if let Some(&model_action) = segments.peek() {
+                let model = model_action.split(':').next().unwrap_or("").trim();
+                if !model.is_empty() {
+                    matched = Some(model.to_owned());
+                }
             }
         }
     }
-    None
+    matched
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,11 +173,12 @@ enum GeminiTapState {
 struct GeminiSseAccumulator {
     model_id: Option<String>,
     last_usage: Option<GeminiRawUsage>,
+    oversized_at_last_usage: u64,
     saw_parse_error: bool,
 }
 
 impl GeminiSseAccumulator {
-    fn handle_event(&mut self, payload: &[u8]) {
+    fn handle_event(&mut self, payload: &[u8], oversized_events_so_far: u64) {
         let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
@@ -188,6 +194,7 @@ impl GeminiSseAccumulator {
         if let Some(usage) = chunk.usage_metadata {
             if !usage.is_empty() {
                 self.last_usage = Some(usage);
+                self.oversized_at_last_usage = oversized_events_so_far;
             }
         }
     }
@@ -196,21 +203,23 @@ impl GeminiSseAccumulator {
         self,
         fallback_model: Option<String>,
         stream_completed: bool,
-        skipped_oversized_lines: bool,
+        final_oversized_events: u64,
     ) -> TokenUsage {
         let model_id = self.model_id.or(fallback_model);
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, model_id);
         }
         let Some(usage) = self.last_usage else {
-            let status = if skipped_oversized_lines {
+            let status = if final_oversized_events > 0 {
                 UsageExtractionStatus::TapLimitExceeded
             } else {
                 UsageExtractionStatus::MissingUpstreamUsage
             };
             return TokenUsage::empty(status, model_id);
         };
-        let status = if stream_completed {
+        let status = if final_oversized_events > self.oversized_at_last_usage {
+            UsageExtractionStatus::TapLimitExceeded
+        } else if stream_completed {
             UsageExtractionStatus::Ok
         } else {
             UsageExtractionStatus::Partial
@@ -265,7 +274,9 @@ impl LlmUsageTap for GeminiUsageTap {
             GeminiTapState::Inactive => {}
             GeminiTapState::Json { buf } => buf.push(decompressed_bytes),
             GeminiTapState::Sse { parser, acc } => {
-                parser.push(decompressed_bytes, &mut |ev| acc.handle_event(ev));
+                parser.push(decompressed_bytes, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
             }
         }
     }
@@ -336,8 +347,10 @@ impl LlmUsageTap for GeminiUsageTap {
                 mut parser,
                 mut acc,
             } => {
-                parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                let skipped = parser.oversized_lines_skipped() > 0;
+                parser.finish(stream_completed, &mut |ev, skipped| {
+                    acc.handle_event(ev, skipped);
+                });
+                let skipped = parser.oversized_lines_skipped();
                 acc.finalize(fallback, stream_completed, skipped)
             }
         }
@@ -364,6 +377,13 @@ mod tests {
         assert_eq!(
             extract_model_from_path(
                 "/v1/projects/demo/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
+            )
+            .as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            extract_model_from_path(
+                "/v1/projects/models/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
             )
             .as_deref(),
             Some("gemini-2.5-pro")
