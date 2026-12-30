@@ -67,8 +67,10 @@ impl RetryKey {
         method: HttpMethod,
         normalized_path: impl Into<String>,
     ) -> Self {
+        let lower = host.as_ref().to_ascii_lowercase();
+        let canonical = lower.strip_suffix('.').unwrap_or(&lower).to_owned();
         Self {
-            host: host.as_ref().to_ascii_lowercase(),
+            host: canonical,
             method,
             path: normalized_path.into(),
         }

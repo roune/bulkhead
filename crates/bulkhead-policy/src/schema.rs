@@ -11,7 +11,9 @@ use bulkhead_core::{
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::path::{PathGlob, local_prefixes_conflict, validate_local_prefix};
+use crate::path::{
+    PathGlob, local_prefixes_conflict, normalize_and_validate_request_path, validate_local_prefix,
+};
 use crate::safety::{
     CanonicalOrigin, LexicalPath, is_http_header_tchar, is_valid_env_var_name,
     parse_and_validate_origin, validate_and_canonicalize_policy_host, validate_audit_state_dir,
@@ -1544,16 +1546,15 @@ fn validate_telemetry(
             };
             let origin_str = format!("{scheme}://{authority}");
             let origin = parse_and_validate_origin(&origin_str, allow_loopback)?;
-            if !path_suffix.is_empty()
-                && !path_suffix
-                    .bytes()
-                    .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
-            {
-                return Err(PolicyError::InvalidConfig(format!(
-                    "telemetry.otel_endpoint '{url}' contains disallowed path characters"
-                )));
-            }
-            let normalized_suffix = if path_suffix == "/" { "" } else { path_suffix };
+            let normalized_suffix = if path_suffix.is_empty() || path_suffix == "/" {
+                String::new()
+            } else {
+                normalize_and_validate_request_path(path_suffix).map_err(|e| {
+                    PolicyError::InvalidConfig(format!(
+                        "telemetry.otel_endpoint '{url}' has invalid path: {e}"
+                    ))
+                })?
+            };
             Some(format!("{}{}", origin.canonical, normalized_suffix))
         }
         None => None,

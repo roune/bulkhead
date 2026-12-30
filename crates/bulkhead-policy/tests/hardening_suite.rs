@@ -1489,3 +1489,108 @@ api = {{ source = "env://API_KEY", inject_header = "authorization", scheme = '{b
         );
     }
 }
+
+// ===========================================================================
+// Round 3 Review Regression Tests (BLOCKER-1 & Non-Blocking #1..3)
+// ===========================================================================
+
+#[test]
+fn rejects_local_nat64_siit_ipv4_compat_discard_benchmark_and_teredo_even_with_public_v4() {
+    let audit_engine = CompiledPolicy::from_toml_str(
+        r#"
+[policy]
+schema_version = 1
+id = "r3-ipv6-floor"
+version = "1.0.0"
+mode = "audit"
+"#,
+    )
+    .unwrap();
+    let audit = state(PolicyMode::Audit);
+
+    // Non-globally-reachable IPv6 prefixes whose low 32 bits form a public IPv4 (`1.1.1.1`)
+    // MUST still be hard-rejected even when `allow_loopback = true`!
+    for blocked in [
+        "64:ff9b:1::1.1.1.1",
+        "64:ff9b:1:2::1.1.1.1",
+        "64:ff9b:1::127.0.0.1",
+        "::ffff:0:1.1.1.1",
+        "::1.1.1.1",
+        "100::1",
+        "2001:2::1",
+        "2001:0:4136:e378:8000:63bf:feff:fefe", // Teredo
+    ] {
+        let ip = IpAddr::from_str(blocked).unwrap();
+        assert!(
+            matches!(
+                validate_ip_safety_floor(ip, false),
+                Err(PolicyError::SafetyFloorViolation { .. })
+            ),
+            "IPv6 '{blocked}' must be rejected (allow_loopback=false)"
+        );
+        assert!(
+            matches!(
+                validate_ip_safety_floor(ip, true),
+                Err(PolicyError::SafetyFloorViolation { ref rule, .. })
+                    if rule == "safety-floor.ip-range"
+            ),
+            "IPv6 '{blocked}' must be rejected with safety-floor.ip-range (allow_loopback=true)"
+        );
+        assert!(validate_and_canonicalize_policy_host(blocked, false).is_err());
+
+        let req = RequestMeta {
+            transport: TransportMode::PatternB,
+            method: HttpMethod::Get,
+            host: format!("[{blocked}]"),
+            port: Some(443),
+            path: "/".to_owned(),
+            local_prefix: None,
+            host_valid: true,
+            route_id: None,
+            traffic_class: TrafficClass::Unknown,
+            endpoint_role: None,
+            credential_slot: None,
+            placeholder_valid: None,
+            content_length: None,
+        };
+        assert!(
+            matches!(
+                audit_engine.evaluate(&req, &audit).unwrap(),
+                Decision::Deny {
+                    reason: DecisionReason::PolicyDenied,
+                    status_code: 403,
+                    ..
+                }
+            ),
+            "IPv6 '{blocked}' must hard-deny in audit mode"
+        );
+    }
+
+    // Standard dual-stack IPv4-mapped public IPv4 (`::ffff:1.1.1.1`) remains accepted;
+    // `::ffff:127.0.0.1` accepted only when `allow_loopback = true`.
+    let mapped_pub = IpAddr::from_str("::ffff:1.1.1.1").unwrap();
+    assert!(validate_ip_safety_floor(mapped_pub, false).is_ok());
+    let mapped_lo = IpAddr::from_str("::ffff:127.0.0.1").unwrap();
+    assert!(validate_ip_safety_floor(mapped_lo, false).is_err());
+    assert!(validate_ip_safety_floor(mapped_lo, true).is_ok());
+
+    // RFC 8215 subnet `64:ff9b:1:1::169.254.169.254` and Teredo-obfuscated `169.254.169.254`
+    // (`0xa9fe ^ 0xffff = 0x5601`) trigger MetadataSsrf!
+    assert!(is_metadata_host("64:ff9b:1:1::169.254.169.254"));
+    assert!(is_metadata_host("2001:0:4136:e378:8000:63bf:5601:5601"));
+
+    // otel_endpoint rejects traversal / double-encoded path suffix
+    assert!(
+        PolicyConfig::from_toml_str(
+            r#"
+[policy]
+schema_version = 1
+id = "otel-bad-path"
+version = "1.0.0"
+[telemetry]
+otel_endpoint = "https://otel.example.com/v1/../traces"
+"#
+        )
+        .is_err()
+    );
+}

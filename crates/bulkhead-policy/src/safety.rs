@@ -115,9 +115,8 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
             (segs[7] & 0xff) as u8,
         ));
     }
-    // NAT64 well-known (`64:ff9b::/96`) and RFC 8215 local (`64:ff9b:1::/96`) prefixes.
-    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || segs[0..6] == [0x0064, 0xff9b, 0x0001, 0, 0, 0]
-    {
+    // NAT64 well-known (`64:ff9b::/96`) and RFC 8215 local (`64:ff9b:1::/48`) prefixes.
+    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || segs[0..3] == [0x0064, 0xff9b, 0x0001] {
         return Some(Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             (segs[6] & 0xff) as u8,
@@ -132,6 +131,17 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
             (segs[1] & 0xff) as u8,
             (segs[2] >> 8) as u8,
             (segs[2] & 0xff) as u8,
+        ));
+    }
+    // Teredo `2001:0000::/32` (RFC 4380; obfuscated client IPv4 in low 32 bits XOR 0xffff).
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let hi = segs[6] ^ 0xffff;
+        let lo = segs[7] ^ 0xffff;
+        return Some(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            (hi & 0xff) as u8,
+            (lo >> 8) as u8,
+            (lo & 0xff) as u8,
         ));
     }
     None
@@ -331,7 +341,7 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
         IpAddr::V4(v4) => check_v4(v4),
         IpAddr::V6(v6) => {
             if let Some(v4) = extract_embedded_ipv4(v6) {
-                return check_v4(v4);
+                check_v4(v4)?;
             }
             let segs = v6.segments();
             let seg0 = segs[0];
@@ -339,12 +349,23 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
             let is_site_local = (seg0 & 0xffc0) == 0xfec0;
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_local_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_siit_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_ipv4_compatible =
+                segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1);
+            let is_discard = segs[0..4] == [0x0100, 0, 0, 0];
+            let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
             let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || is_link_local
                 || is_site_local
                 || is_local_nat64
+                || is_siit_translated
+                || is_ipv4_compatible
+                || is_discard
+                || is_benchmarking
+                || is_teredo
                 || is_documentation
             {
                 return Err(PolicyError::SafetyFloorViolation {
