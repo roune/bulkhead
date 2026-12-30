@@ -11,15 +11,19 @@
 //! 2. Read and deserialize [`LauncherConfig`] from FD `<N>` (bounded) and close
 //!    FD `<N>`.
 //! 3. Validate all paths and build [`nono::CapabilitySet`] enforcing
-//!    `.proxy_only(port).block_dns()`, `/dev/null` read-write, minimal system
-//!    read-only paths, sandbox-local `HOME`/`TMPDIR`, workspace read-write, and
-//!    scoped tool/extra paths.
+//!    `.proxy_only(port).block_dns()`, `/dev/null` read-write, `/dev/tty`
+//!    read-write only when `interactive == true`, minimal system read-only
+//!    paths, sandbox-local `HOME`/`TMPDIR`, workspace read-write, and scoped
+//!    tool/extra paths.
 //! 4. If `interactive`, establish a new session (`setsid`) and acquire FD 0
 //!    (the PTY slave) as the controlling terminal (`TIOCSCTTY`).
-//! 5. Sweep all inherited file descriptors `>= 3` (`sweep_fds_from(3)`).
+//! 5. Sweep all inherited file descriptors `>= 3` (`sweep_fds_from(3)`—or
+//!    relocate Linux seccomp handoff pipes to slots 3/4 and sweep `>= 5`).
 //! 6. Apply the irreversible OS sandbox (macOS Seatbelt via
 //!    `Sandbox::apply_auto`; Linux Landlock V4+ + static seccomp TCP-only
-//!    baseline via `Sandbox::apply_seccomp(..., SeccompOpts::network_baseline())`).
+//!    baseline via `Sandbox::apply_seccomp(..., SeccompOpts::network_baseline())`
+//!    plus optional `install_seccomp_proxy_filter` loopback destination-IP and
+//!    `AF_UNIX` mediation handoff).
 //! 7. Replace the process image via `CommandExt::exec()`.
 
 use std::convert::Infallible;
@@ -94,6 +98,12 @@ pub fn check_platform_support() -> Result<PlatformSupport, RuntimeError> {
                 "Linux Landlock ABI {detected} lacks V4+ TCP network filtering required for proxy_only isolation"
             )));
         }
+        if !detected.has_scoping() {
+            tracing::warn!(
+                abi = %detected,
+                "Linux Landlock ABI lacks V6 signal/abstract-unix scoping; relying on seccomp proxy mediation"
+            );
+        }
         let info = Sandbox::support_info();
         Ok(PlatformSupport {
             platform: info.platform,
@@ -153,6 +163,11 @@ pub struct LauncherConfig {
     /// Whether the child owns an interactive PTY and must call `setsid()` +
     /// `TIOCSCTTY` before sandbox activation.
     pub interactive: bool,
+    /// Optional Linux seccomp-notify handoff pipe pair `(handoff_write_fd, ack_read_fd)`
+    /// wired by [`crate::NonoRuntime`] to enforce destination-IP loopback
+    /// confinement and `AF_UNIX` mediation on top of Landlock V4+.
+    #[serde(default)]
+    pub seccomp_handoff_fds: Option<(RawFd, RawFd)>,
 }
 
 impl LauncherConfig {
@@ -180,6 +195,7 @@ impl LauncherConfig {
             tool_dirs: profile.tool_dirs.clone(),
             proxy_port: profile.proxy_port,
             interactive,
+            seccomp_handoff_fds: None,
         }
     }
 
@@ -328,12 +344,16 @@ pub fn exec_sandboxed(config: &LauncherConfig) -> Result<Infallible, RuntimeErro
         attach_controlling_tty_in_child()?;
     }
 
-    // Mandatory pre-sandbox FD sweep (`>= 3`), executed immediately BEFORE
-    // Seatbelt/Landlock/seccomp activation (RFC-001 §5).
-    sweep_fds_from(3)?;
+    #[cfg(target_os = "linux")]
+    apply_linux_sandbox_and_sweep(&caps, config.seccomp_handoff_fds)?;
 
-    // Apply irreversible kernel sandbox.
-    apply_os_sandbox(&caps)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Mandatory pre-sandbox FD sweep (`>= 3`), executed immediately BEFORE
+        // Seatbelt activation (RFC-001 §5).
+        sweep_fds_from(3)?;
+        apply_os_sandbox(&caps)?;
+    }
 
     // Replace process image with target executable. The process environment
     // was already scrubbed by the parent supervisor (`Command::env_clear().envs(...)`).
@@ -346,6 +366,87 @@ pub fn exec_sandboxed(config: &LauncherConfig) -> Result<Infallible, RuntimeErro
         "exec('{}') failed after sandbox activation: {err}",
         config.program
     )))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn apply_linux_sandbox_and_sweep(
+    caps: &CapabilitySet,
+    seccomp_handoff_fds: Option<(RawFd, RawFd)>,
+) -> Result<(), RuntimeError> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    use crate::fd::relocate_pair_to_slots_3_4;
+    use crate::seccomp_proxy::SECCOMP_HANDOFF_ACK;
+
+    let Some((handoff_w_raw, ack_r_raw)) = seccomp_handoff_fds else {
+        sweep_fds_from(3)?;
+        apply_os_sandbox(caps)?;
+        return Ok(());
+    };
+
+    if handoff_w_raw < 3 || ack_r_raw < 3 || handoff_w_raw == ack_r_raw {
+        return Err(RuntimeError::InvalidSpec(format!(
+            "invalid seccomp_handoff_fds ({handoff_w_raw}, {ack_r_raw})"
+        )));
+    }
+
+    // SAFETY: `handoff_w_raw` and `ack_r_raw` are distinct inherited pipe FDs
+    // >= 3 handed exclusively to this single-threaded re-exec child by
+    // `NonoRuntime::spawn`.
+    let handoff_w_owned = unsafe { OwnedFd::from_raw_fd(handoff_w_raw) };
+    let ack_r_owned = unsafe { OwnedFd::from_raw_fd(ack_r_raw) };
+
+    // Relocate both handoff FDs to slots 3 & 4 (with O_CLOEXEC) and sweep
+    // every other inherited FD >= 5 BEFORE Landlock/seccomp activation.
+    let (handoff_w_slot3, ack_r_slot4) = relocate_pair_to_slots_3_4(handoff_w_owned, ack_r_owned)?;
+    sweep_fds_from(5)?;
+
+    // 1. Apply Landlock V4+ (FS + TCP proxy_only port + V6 scopes) + static
+    //    seccomp TcpOnly baseline (denies UDP/53, raw sockets, io_uring).
+    apply_os_sandbox(caps)?;
+
+    // 2. Layer seccomp-notify proxy filter trapping connect/bind/sendto/
+    //    sendmsg/sendmmsg so the parent supervisor confines destination IPs
+    //    strictly to loopback (127.0.0.1 / ::1) on `proxy_port` and blocks
+    //    ungranted AF_UNIX sockets.
+    let notify_fd = nono::sandbox::install_seccomp_proxy_filter(false).map_err(|e| {
+        RuntimeError::LaunchFailed(format!(
+            "failed to install Linux seccomp-notify proxy filter: {e}"
+        ))
+    })?;
+
+    // 3. Send notify_fd number to parent (write(2) is not trapped by seccomp)
+    //    and wait for parent to extract it via pidfd_getfd(2) and start the
+    //    mediator thread.
+    let notify_num: i32 = notify_fd.as_raw_fd();
+    let mut handoff_writer = std::fs::File::from(handoff_w_slot3);
+    handoff_writer
+        .write_all(&notify_num.to_ne_bytes())
+        .map_err(|e| {
+            RuntimeError::LaunchFailed(format!("failed sending seccomp notify fd to parent: {e}"))
+        })?;
+    drop(handoff_writer);
+
+    let mut ack_reader = std::fs::File::from(ack_r_slot4);
+    let mut ack_byte = [0u8; 1];
+    ack_reader.read_exact(&mut ack_byte).map_err(|e| {
+        RuntimeError::LaunchFailed(format!(
+            "parent failed to acknowledge seccomp notify handoff: {e}"
+        ))
+    })?;
+    drop(ack_reader);
+    drop(notify_fd);
+
+    if ack_byte[0] != SECCOMP_HANDOFF_ACK {
+        return Err(RuntimeError::LaunchFailed(format!(
+            "unexpected seccomp handoff ack byte 0x{:02x}",
+            ack_byte[0]
+        )));
+    }
+
+    Ok(())
 }
 
 /// Convenience entrypoint combining [`read_config_from_fd`] and
@@ -402,6 +503,7 @@ pub(crate) fn validate_launcher_config(
         &config.extra_writes,
         &config.tool_dirs,
         config.proxy_port,
+        config.interactive,
     )?;
 
     let working_dir = config.working_dir.canonicalize().map_err(|e| {
@@ -499,6 +601,7 @@ mod tests {
             tool_dirs: Vec::new(),
             proxy_port: 18080,
             interactive: false,
+            seccomp_handoff_fds: None,
         }
     }
 

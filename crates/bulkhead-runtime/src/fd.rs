@@ -8,25 +8,55 @@
 //! with `EPERM` and Linux seccomp blocking `SYS_close_range`.
 
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use bulkhead_core::RuntimeError;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 
-/// Creates a Unix pipe with `FD_CLOEXEC` set on both ends so neither end can
-/// leak to unrelated concurrent child processes spawned by other Tokio tasks.
+/// Creates a Unix pipe with `FD_CLOEXEC` set atomically (via `pipe2` on Linux)
+/// and guarantees both ends have descriptor numbers `>= 3` so they cannot be
+/// clobbered by stdio wiring (`0`, `1`, `2`).
 pub fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), RuntimeError> {
-    let (read_fd, write_fd) = nix::unistd::pipe().map_err(|e| {
-        RuntimeError::LaunchFailed(format!("failed to create launcher config pipe: {e}"))
-    })?;
-    set_cloexec(&read_fd)?;
-    set_cloexec(&write_fd)?;
+    #[cfg(target_os = "linux")]
+    let (read_fd, write_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .map_err(|e| RuntimeError::LaunchFailed(format!("failed to create CLOEXEC pipe: {e}")))?;
+
+    #[cfg(not(target_os = "linux"))]
+    let (read_fd, write_fd) = {
+        let (r, w) = nix::unistd::pipe().map_err(|e| {
+            RuntimeError::LaunchFailed(format!("failed to create launcher config pipe: {e}"))
+        })?;
+        set_cloexec(&r)?;
+        set_cloexec(&w)?;
+        (r, w)
+    };
+
+    let read_fd = ensure_fd_at_least(read_fd, 3)?;
+    let write_fd = ensure_fd_at_least(write_fd, 3)?;
     Ok((read_fd, write_fd))
+}
+
+/// Ensures `fd` has a descriptor number `>= min_fd`, relocating it via
+/// `fcntl(F_DUPFD_CLOEXEC, min_fd)` if necessary.
+pub fn ensure_fd_at_least(fd: OwnedFd, min_fd: RawFd) -> Result<OwnedFd, RuntimeError> {
+    if fd.as_raw_fd() >= min_fd {
+        return Ok(fd);
+    }
+    dup_cloexec_at_least(fd.as_fd(), min_fd)
+}
+
+#[allow(unsafe_code)]
+fn dup_cloexec_at_least(fd: BorrowedFd<'_>, min_fd: RawFd) -> Result<OwnedFd, RuntimeError> {
+    let duped = fcntl(fd, FcntlArg::F_DUPFD_CLOEXEC(min_fd)).map_err(|e| {
+        RuntimeError::LaunchFailed(format!("fcntl(F_DUPFD_CLOEXEC, {min_fd}) failed: {e}"))
+    })?;
+    // SAFETY: `F_DUPFD_CLOEXEC` returned a fresh, unique open FD owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
 /// Sets `FD_CLOEXEC` on an open file descriptor.
 pub fn set_cloexec(fd: &OwnedFd) -> Result<(), RuntimeError> {
-    set_cloexec_borrowed(std::os::fd::AsFd::as_fd(fd))
+    set_cloexec_borrowed(fd.as_fd())
 }
 
 /// Sets `FD_CLOEXEC` on a borrowed file descriptor.
@@ -41,21 +71,62 @@ pub fn set_cloexec_borrowed(fd: BorrowedFd<'_>) -> Result<(), RuntimeError> {
 }
 
 /// Async-signal-safe helper intended exclusively for `CommandExt::pre_exec` to
-/// clear `FD_CLOEXEC` on the single config pipe read descriptor inherited by
-/// the re-exec child.
+/// clear `FD_CLOEXEC` on specific inherited pipe FDs for the re-exec child.
 ///
 /// Uses only `libc::fcntl`, which is strictly POSIX async-signal-safe and
 /// performs zero heap allocations.
 #[allow(unsafe_code)]
 pub fn clear_cloexec_async_signal_safe(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `fcntl(F_SETFD, 0)` is POSIX async-signal-safe, operates on the
-    // single config pipe FD kept open by the parent across `Command::spawn()`,
-    // and performs no allocation or Rust lock acquisition.
+    // SAFETY: `fcntl(F_SETFD, 0)` is POSIX async-signal-safe, operates on an
+    // inherited pipe FD kept open by the parent across `Command::spawn()`, and
+    // performs no allocation or Rust lock acquisition.
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Relocates two owned descriptors to exact FD slots `3` and `4` (both marked
+/// `FD_CLOEXEC`) inside the single-threaded re-exec launcher so
+/// `sweep_fds_from(5)` can close every other inherited FD cleanly.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn relocate_pair_to_slots_3_4(
+    first: OwnedFd,
+    second: OwnedFd,
+) -> Result<(OwnedFd, OwnedFd), RuntimeError> {
+    // First move both >= 5 so neither can clobber the other when dup2'ing into
+    // slots 3 and 4.
+    let tmp_a = dup_cloexec_at_least(first.as_fd(), 5)?;
+    let tmp_b = dup_cloexec_at_least(second.as_fd(), 5)?;
+    drop(first);
+    drop(second);
+
+    // SAFETY: `tmp_a` and `tmp_b` are distinct open FDs >= 5; `dup3` atomically
+    // installs them at slots 3 and 4 with `O_CLOEXEC` set. Called strictly in
+    // the single-threaded re-exec launcher prior to `sweep_fds_from(5)`.
+    let rc_a = unsafe { libc::dup3(tmp_a.as_raw_fd(), 3, libc::O_CLOEXEC) };
+    if rc_a < 0 {
+        return Err(RuntimeError::LaunchFailed(format!(
+            "dup3 to slot 3 failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let slot_3 = unsafe { OwnedFd::from_raw_fd(3) };
+
+    let rc_b = unsafe { libc::dup3(tmp_b.as_raw_fd(), 4, libc::O_CLOEXEC) };
+    if rc_b < 0 {
+        return Err(RuntimeError::LaunchFailed(format!(
+            "dup3 to slot 4 failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let slot_4 = unsafe { OwnedFd::from_raw_fd(4) };
+
+    drop(tmp_a);
+    drop(tmp_b);
+    Ok((slot_3, slot_4))
 }
 
 /// Closes all open file descriptors `>= min_fd` in the current single-threaded
@@ -66,7 +137,8 @@ pub fn clear_cloexec_async_signal_safe(fd: RawFd) -> io::Result<()> {
 /// Landlock, or seccomp (never inside `pre_exec` of a multi-threaded parent).
 ///
 /// - On Linux: uses `SYS_close_range(min_fd, u32::MAX, 0)` (Linux 5.9+) with
-///   automatic fallback to `/proc/self/fd` enumeration on `ENOSYS`/`EINVAL`.
+///   automatic fallback to `/proc/self/fd` enumeration on `ENOSYS`, `EINVAL`,
+///   or `EPERM` (e.g., restricted container seccomp profiles).
 /// - On macOS: enumerates `/dev/fd` and closes all open FDs `>= min_fd`.
 pub fn sweep_fds_from(min_fd: RawFd) -> Result<(), RuntimeError> {
     if min_fd < 3 {
@@ -80,10 +152,13 @@ pub fn sweep_fds_from(min_fd: RawFd) -> Result<(), RuntimeError> {
         match close_range_linux(min_fd) {
             Ok(()) => return Ok(()),
             Err(err)
-                if err.raw_os_error() == Some(libc::ENOSYS)
-                    || err.raw_os_error() == Some(libc::EINVAL) =>
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EPERM)
+                ) =>
             {
-                // Kernel predates close_range(2) (< 5.9); fall back to /proc/self/fd.
+                // Kernel predates close_range(2) (< 5.9) or container seccomp
+                // returns EPERM for close_range; fall back to /proc/self/fd.
             }
             Err(err) => {
                 return Err(RuntimeError::LaunchFailed(format!(
@@ -187,7 +262,6 @@ fn close_raw_fd(fd: RawFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     #[test]
     fn refuses_to_sweep_stdio_fds() {
@@ -198,8 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn cloexec_pipe_sets_fd_cloexec_on_both_ends() {
+    fn cloexec_pipe_sets_fd_cloexec_on_both_ends_and_avoids_stdio() {
         let (r, w) = create_cloexec_pipe().unwrap();
+        assert!(r.as_raw_fd() >= 3);
+        assert!(w.as_raw_fd() >= 3);
         let r_flags = fcntl(&r, FcntlArg::F_GETFD).unwrap();
         let w_flags = fcntl(&w, FcntlArg::F_GETFD).unwrap();
         assert_ne!(r_flags & libc::FD_CLOEXEC, 0);

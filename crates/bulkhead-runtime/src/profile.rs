@@ -1,10 +1,13 @@
 //! Minimal verified read/temp sandbox profile and fail-closed path validation.
 //!
 //! Enforces the filesystem and network safety floors from RFC-001, RFC-002
-//! (`OQ-03`), and RFC-006 §2:
+//! (`OQ-03`), and RFC-006 §2 / §8.1:
 //!
 //! - Network is unconditionally locked to `CapabilitySet::proxy_only(port).block_dns()`.
 //! - `/dev/null` is granted `AccessMode::ReadWrite` (required by `git`, RFC-002 §5.5).
+//! - `/dev/tty` is granted `AccessMode::ReadWrite` **only** when `interactive == true`
+//!   (where `setsid()` + `TIOCSCTTY` binds `/dev/tty` exclusively to the child's
+//!   private PTY slave).
 //! - Broad host roots (`/`, `/Users`, `/home`, `$HOME`, `$HOME/Library`, `/tmp`,
 //!   `/private/tmp`, `/var/folders`, `/etc`, `/var`, `/run`, `/var/run`, `/dev`)
 //!   are rejected fail-closed for workspace, extra read/write, and tool grants.
@@ -12,16 +15,18 @@
 //!   `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, Keychains,
 //!   `/var/run/mDNSResponder`, `/run/systemd/resolve`, `/var/run/nscd`, and
 //!   `audit_state_dir`) are rejected in **both** ancestor and descendant
-//!   directions so neither direct access nor enclosing-directory grants can
-//!   expose them.
+//!   directions—including against baseline OS system read grants—so neither
+//!   direct access nor enclosing-directory grants can expose them.
 //! - User-home version managers (`~/.nvm/versions/node/<ver>`, `~/.local/bin`,
 //!   `~/.pyenv/versions/<ver>`, `~/.cargo/bin`) are narrowly resolved without
 //!   ever granting `$HOME` itself (RFC-002 §5.5).
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use bulkhead_core::RuntimeError;
+use nix::unistd::{Uid, User};
 use nono::{AccessMode, CapabilitySet, NetworkMode};
 
 /// Resolved host-context used to validate every sandbox filesystem path.
@@ -29,7 +34,7 @@ use nono::{AccessMode, CapabilitySet, NetworkMode};
 pub struct PathValidationContext {
     /// Canonical host home directory, if detectable.
     pub host_home: Option<PathBuf>,
-    /// Canonical (or ancestor-canonicalized) audit state directory that must
+    /// Canonical (or component-resolved) audit state directory that must
     /// remain strictly unreachable inside the sandbox.
     pub audit_state_dir: PathBuf,
     /// Canonical broad roots that can never be granted as workspace,
@@ -42,9 +47,18 @@ pub struct PathValidationContext {
 
 impl PathValidationContext {
     /// Builds a fail-closed validation context from the current host environment
-    /// and the session's `audit_state_dir`.
+    /// (falling back to `passwd` lookup when `HOME` is unset) and the session's
+    /// `audit_state_dir`.
     pub fn from_host(audit_state_dir: &Path) -> Result<Self, RuntimeError> {
-        let host_home = std::env::var_os("HOME").map(PathBuf::from);
+        let host_home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                User::from_uid(Uid::effective())
+                    .ok()
+                    .flatten()
+                    .map(|u| u.dir)
+            });
         Self::new(host_home.as_deref(), audit_state_dir)
     }
 
@@ -56,6 +70,22 @@ impl PathValidationContext {
             return Err(RuntimeError::InvalidSpec(
                 "audit_state_dir cannot be filesystem root '/'".to_owned(),
             ));
+        }
+
+        // RFC-006 §8.1: `audit_state_dir` must never overlap any baseline
+        // readable system path granted to the sandbox.
+        for sys_path in baseline_system_read_dirs()
+            .iter()
+            .chain(baseline_system_read_files().iter())
+        {
+            let p = Path::new(sys_path);
+            let resolved_sys = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            if paths_overlap(&resolved_audit, &resolved_sys) || paths_overlap(&resolved_audit, p) {
+                return Err(RuntimeError::InvalidSpec(format!(
+                    "audit_state_dir '{}' overlaps baseline sandbox read path '{sys_path}'",
+                    resolved_audit.display()
+                )));
+            }
         }
 
         let resolved_home = match host_home {
@@ -94,7 +124,6 @@ impl PathValidationContext {
         let mut forbidden_paths = Vec::new();
         for sys_forbidden in [
             "/Library/Keychains",
-            "/System/Library/Keychains",
             "/var/run/mDNSResponder",
             "/private/var/run/mDNSResponder",
             "/run/systemd/resolve",
@@ -211,7 +240,9 @@ impl PathValidationContext {
         // 4. For write grants, refuse granting write access to OS system trees.
         if mode != AccessMode::Read {
             for sys_ro in system_immutable_roots() {
-                if paths_overlap(canonical, Path::new(sys_ro)) {
+                let p = Path::new(sys_ro);
+                let resolved_sys = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                if paths_overlap(canonical, &resolved_sys) || paths_overlap(canonical, p) {
                     return Err(RuntimeError::InvalidSpec(format!(
                         "{label} '{}' cannot grant write access to system path '{sys_ro}'",
                         canonical.display()
@@ -244,6 +275,8 @@ pub struct ValidatedProfile {
     pub tool_dirs: Vec<PathBuf>,
     /// Loopback proxy TCP port (strictly non-zero).
     pub proxy_port: u16,
+    /// Whether interactive PTY mode is active (gates `/dev/tty` RW grant).
+    pub interactive: bool,
 }
 
 /// Validates all paths in a launch request and resolves any narrowly scoped
@@ -260,6 +293,7 @@ pub fn validate_and_plan_profile(
     extra_writes: &[PathBuf],
     explicit_tool_dirs: &[PathBuf],
     proxy_port: u16,
+    interactive: bool,
 ) -> Result<ValidatedProfile, RuntimeError> {
     if proxy_port == 0 {
         return Err(RuntimeError::InvalidSpec(
@@ -307,6 +341,7 @@ pub fn validate_and_plan_profile(
         extra_writes: validated_writes.into_iter().collect(),
         tool_dirs: validated_tool_dirs.into_iter().collect(),
         proxy_port,
+        interactive,
     })
 }
 
@@ -329,8 +364,11 @@ pub fn validate_program_name(program: &str) -> Result<(), RuntimeError> {
 /// outside baseline OS system directories (e.g., `~/.nvm/versions/node/v24.13.0`
 /// or `~/.local/bin`, per RFC-002 §5.5).
 ///
-/// Rejects binaries placed directly in `$HOME` or inside forbidden paths so
-/// `$HOME` or sensitive host directories are never accidentally whitelisted.
+/// Relative paths containing `/` are resolved strictly relative to
+/// `workspace_dir` (never the parent supervisor's CWD), and empty `PATH`
+/// entries are ignored. Rejects binaries placed directly in `$HOME` or inside
+/// forbidden paths so `$HOME` or sensitive host directories are never
+/// accidentally whitelisted.
 pub fn resolve_scoped_tool_dir(
     program: &str,
     path_env: Option<&str>,
@@ -339,7 +377,7 @@ pub fn resolve_scoped_tool_dir(
     extra_reads: &BTreeSet<PathBuf>,
     extra_writes: &BTreeSet<PathBuf>,
 ) -> Result<Option<PathBuf>, RuntimeError> {
-    let Some(exe_path) = locate_executable(program, path_env) else {
+    let Some(exe_path) = locate_executable(program, path_env, workspace_dir) else {
         return Ok(None);
     };
 
@@ -424,25 +462,47 @@ fn narrow_tool_root(exe_parent: &Path) -> &Path {
     exe_parent
 }
 
-fn locate_executable(program: &str, path_env: Option<&str>) -> Option<PathBuf> {
-    let as_path = Path::new(program);
+fn locate_executable(
+    program: &str,
+    path_env: Option<&str>,
+    workspace_dir: &Path,
+) -> Option<PathBuf> {
     if program.contains('/') {
-        return as_path.exists().then(|| as_path.to_path_buf());
+        let as_path = Path::new(program);
+        let candidate = if as_path.is_absolute() {
+            as_path.to_path_buf()
+        } else {
+            workspace_dir.join(as_path)
+        };
+        return candidate.is_file().then_some(candidate);
     }
+
     let search_path = path_env?;
     for dir in std::env::split_paths(search_path) {
+        // Ignore empty PATH entries (`:`) which POSIX interprets as CWD.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
 /// Builds a `nono::CapabilitySet` from a [`ValidatedProfile`], unconditionally
 /// enforcing `.proxy_only(port).block_dns()`, `/dev/null` read-write, minimal
 /// verified OS system read-only paths, sandbox-local `HOME`/`TMPDIR`,
-/// workspace read-write, and validated scoped reads/writes/tool dirs.
+/// workspace read-write, `/dev/tty` read-write only when `interactive == true`,
+/// and validated scoped reads/writes/tool dirs.
 pub fn build_capability_set(profile: &ValidatedProfile) -> Result<CapabilitySet, RuntimeError> {
     if profile.proxy_port == 0 {
         return Err(RuntimeError::InvalidSpec(
@@ -484,6 +544,22 @@ pub fn build_capability_set(profile: &ValidatedProfile) -> Result<CapabilitySet,
         .map_err(|e| {
             RuntimeError::LaunchFailed(format!("failed to grant /dev/null read-write: {e}"))
         })?;
+
+    // Interactive PTY runs bind `/dev/tty` exclusively to the child's private
+    // PTY slave via `setsid()` + `TIOCSCTTY`; TUIs (crossterm, ratatui,
+    // ncurses, readline) require read-write access to `/dev/tty`.
+    if profile.interactive {
+        let dev_tty = Path::new("/dev/tty");
+        if dev_tty.exists() && !dev_tty.is_dir() {
+            caps = caps
+                .allow_file(dev_tty, AccessMode::ReadWrite)
+                .map_err(|e| {
+                    RuntimeError::LaunchFailed(format!(
+                        "failed to grant /dev/tty read-write for interactive PTY: {e}"
+                    ))
+                })?;
+        }
+    }
 
     // Workspace and sandbox-local HOME / TMPDIR (ReadWrite).
     caps = caps
@@ -532,7 +608,7 @@ pub fn build_capability_set(profile: &ValidatedProfile) -> Result<CapabilitySet,
     }
 
     // Defense-in-depth self-audit of the constructed CapabilitySet before
-    // returning it to the launcher.
+    // returning it to the launcher (RFC-001 & RFC-006 §8.1).
     debug_assert!(!caps.dns_enabled());
     if caps.dns_enabled() {
         return Err(RuntimeError::LaunchFailed(
@@ -545,6 +621,15 @@ pub fn build_capability_set(profile: &ValidatedProfile) -> Result<CapabilitySet,
         other => {
             return Err(RuntimeError::LaunchFailed(format!(
                 "invariant violation: unexpected network mode {other:?}"
+            )));
+        }
+    }
+    for cap in caps.fs_capabilities() {
+        if paths_overlap(&cap.resolved, &profile.audit_state_dir) {
+            return Err(RuntimeError::InvalidSpec(format!(
+                "invariant violation: granted sandbox path '{}' overlaps audit_state_dir '{}'",
+                cap.resolved.display(),
+                profile.audit_state_dir.display()
             )));
         }
     }
@@ -668,15 +753,19 @@ fn system_immutable_roots() -> &'static [&'static str] {
             "/bin",
             "/sbin",
             "/System",
-            "/Library/Developer/CommandLineTools",
+            "/Library",
             "/opt/homebrew",
             "/private/etc",
+            "/dev",
         ]
     }
 
     #[cfg(target_os = "linux")]
     {
-        &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc"]
+        &[
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/dev", "/proc", "/sys",
+            "/boot",
+        ]
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -721,9 +810,14 @@ fn canonicalize_existing_dir(path: &Path, label: &str) -> Result<PathBuf, Runtim
     Ok(canonical)
 }
 
-/// Canonicalizes `path` if it exists; otherwise canonicalizes its nearest
-/// existing ancestor and lexically normalizes the remaining suffix so
-/// non-existent `audit_state_dir` paths still prevent overlap/traversal tricks.
+/// Resolves `path` component-by-component from left to right, canonicalizing
+/// every existing prefix (including symlinks) **before** applying `..`, and
+/// failing closed on dangling symlinks or `..` traversal across non-existent
+/// segments.
+///
+/// This eliminates symlink+`..` bypasses (e.g., `/tmp/link/../audit` where
+/// `/tmp/link -> /var/real/sub`) when `audit_state_dir` does not yet exist on
+/// disk.
 fn resolve_path_allow_missing(path: &Path, label: &str) -> Result<PathBuf, RuntimeError> {
     if path.as_os_str().is_empty() {
         return Err(RuntimeError::InvalidSpec(format!(
@@ -739,6 +833,7 @@ fn resolve_path_allow_missing(path: &Path, label: &str) -> Result<PathBuf, Runti
         path.to_path_buf()
     } else {
         std::env::current_dir()
+            .and_then(|d| d.canonicalize())
             .map_err(|e| {
                 RuntimeError::InvalidSpec(format!(
                     "failed to resolve relative {label} path '{}': {e}",
@@ -748,31 +843,58 @@ fn resolve_path_allow_missing(path: &Path, label: &str) -> Result<PathBuf, Runti
             .join(path)
     };
 
-    let normalized = lexical_normalize(&abs);
+    let mut cur = PathBuf::new();
+    let mut in_missing_tail = false;
 
-    // Walk upward until we find an existing ancestor to canonicalize (resolving
-    // symlinks such as `/var -> /private/var` on macOS).
-    let mut existing = normalized.as_path();
-    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            suffix.push(name);
-            match existing.parent() {
-                Some(parent) => existing = parent,
-                None => break,
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if in_missing_tail {
+                    return Err(RuntimeError::InvalidSpec(format!(
+                        "{label} path '{}' contains '..' after a non-existent segment",
+                        path.display()
+                    )));
+                }
+                // `cur` is already canonicalized up to this point, so popping
+                // resolves `..` against the real symlink target.
+                cur.pop();
             }
-        } else {
-            break;
+            Component::Normal(part) => {
+                cur.push(part);
+                if !in_missing_tail {
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(_) => {
+                            // Exists (or is a symlink); canonicalize now so
+                            // symlinks resolve before any subsequent `..` and
+                            // dangling symlinks fail closed.
+                            cur = cur.canonicalize().map_err(|e| {
+                                RuntimeError::InvalidSpec(format!(
+                                    "{label} path '{}' contains unresolvable or dangling symlink '{}': {e}",
+                                    path.display(),
+                                    cur.display()
+                                ))
+                            })?;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            in_missing_tail = true;
+                        }
+                        Err(err) => {
+                            return Err(RuntimeError::InvalidSpec(format!(
+                                "{label} path '{}' failed metadata lookup at '{}': {err}",
+                                path.display(),
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let mut base = existing
-        .canonicalize()
-        .unwrap_or_else(|_| existing.to_path_buf());
-    for part in suffix.into_iter().rev() {
-        base.push(part);
-    }
-    Ok(base)
+    Ok(cur)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -893,6 +1015,42 @@ mod tests {
     }
 
     #[test]
+    fn rejects_symlink_dotdot_bypass_on_uncreated_audit_state_dir() {
+        let tmp = TempDir::new().unwrap();
+        let real_root = tmp.path().join("real_root");
+        let real_sub = real_root.join("sub");
+        let decoy_dir = tmp.path().join("decoy");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::create_dir_all(&decoy_dir).unwrap();
+
+        // `/decoy/link -> /real_root/sub`; so `/decoy/link/../audit` truly
+        // resolves to `/real_root/audit`, NOT `/decoy/audit`.
+        let link = decoy_dir.join("link");
+        std::os::unix::fs::symlink(&real_sub, &link).unwrap();
+        let sneaky_audit = link.join("..").join("audit");
+
+        let ctx = PathValidationContext::new(None, &sneaky_audit).unwrap();
+        assert_eq!(
+            ctx.audit_state_dir,
+            real_root.canonicalize().unwrap().join("audit")
+        );
+        // Therefore granting `real_root` as workspace MUST fail closed.
+        assert!(ctx.validate_workspace_dir(&real_root).is_err());
+
+        // `..` after a non-existent segment must also fail closed.
+        let bad_missing = tmp.path().join("nonexistent").join("..").join("audit");
+        assert!(PathValidationContext::new(None, &bad_missing).is_err());
+    }
+
+    #[test]
+    fn rejects_audit_state_dir_under_baseline_system_read_paths() {
+        // `/usr/local/var/bulkhead` lies under `/usr` (Linux) and `/usr/local` (macOS).
+        let err =
+            PathValidationContext::new(None, Path::new("/usr/local/var/bulkhead")).unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidSpec(_)));
+    }
+
+    #[test]
     fn rejects_write_access_to_system_dirs() {
         let tmp = TempDir::new().unwrap();
         let audit_dir = tmp.path().join("audit");
@@ -900,6 +1058,34 @@ mod tests {
 
         assert!(ctx.validate_extra_write(Path::new("/usr")).is_err());
         assert!(ctx.validate_extra_write(Path::new("/usr/bin")).is_err());
+    }
+
+    #[test]
+    fn relative_program_resolves_against_workspace_dir_not_parent_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let audit = tmp.path().join("audit");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&audit).unwrap();
+
+        let ws_script = ws.join("run.sh");
+        fs::write(&ws_script, "#!/bin/sh\n").unwrap();
+
+        let ctx = PathValidationContext::new(None, &audit).unwrap();
+        let ws_canon = ctx.validate_workspace_dir(&ws).unwrap();
+        let empty = BTreeSet::new();
+
+        // `./run.sh` resolves inside `workspace_dir`, requiring no extra tool dir.
+        let resolved = resolve_scoped_tool_dir(
+            "./run.sh",
+            Some("::/usr/bin"),
+            &ctx,
+            &ws_canon,
+            &empty,
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(resolved, None);
     }
 
     #[test]
@@ -961,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_set_enforces_proxy_only_block_dns_and_dev_null_rw() {
+    fn capability_set_enforces_proxy_only_block_dns_dev_null_and_interactive_tty() {
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("fake_home");
         let workspace = tmp.path().join("workspace");
@@ -973,7 +1159,9 @@ mod tests {
         }
 
         let ctx = PathValidationContext::new(Some(&fake_home), &audit_dir).unwrap();
-        let profile = validate_and_plan_profile(
+
+        // Headless profile: /dev/null RW present, /dev/tty absent.
+        let headless = validate_and_plan_profile(
             &ctx,
             "/usr/bin/env",
             Some("/usr/bin:/bin"),
@@ -984,14 +1172,14 @@ mod tests {
             &[],
             &[],
             18080,
+            false,
         )
         .unwrap();
+        let caps_headless = build_capability_set(&headless).unwrap();
 
-        let caps = build_capability_set(&profile).unwrap();
-
-        assert!(!caps.dns_enabled(), "block_dns() must be enforced");
+        assert!(!caps_headless.dns_enabled(), "block_dns() must be enforced");
         assert_eq!(
-            caps.network_mode(),
+            caps_headless.network_mode(),
             &NetworkMode::ProxyOnly {
                 port: 18080,
                 bind_ports: Vec::new(),
@@ -1000,19 +1188,48 @@ mod tests {
 
         let dev_null = Path::new("/dev/null").canonicalize().unwrap();
         assert!(
-            caps.fs_capabilities()
+            caps_headless
+                .fs_capabilities()
                 .iter()
                 .any(|c| c.resolved == dev_null && c.is_file && c.access == AccessMode::ReadWrite),
             "/dev/null ReadWrite must be granted"
         );
 
-        let ws_canon = workspace.canonicalize().unwrap();
-        assert!(
-            caps.fs_capabilities()
-                .iter()
-                .any(|c| c.resolved == ws_canon && !c.is_file && c.access == AccessMode::ReadWrite),
-            "workspace_dir ReadWrite must be granted"
-        );
+        if let Ok(dev_tty) = Path::new("/dev/tty").canonicalize() {
+            assert!(
+                !caps_headless
+                    .fs_capabilities()
+                    .iter()
+                    .any(|c| c.resolved == dev_tty),
+                "/dev/tty must NOT be granted in headless mode"
+            );
+
+            // Interactive profile: /dev/tty RW granted.
+            let interactive = validate_and_plan_profile(
+                &ctx,
+                "/usr/bin/env",
+                Some("/usr/bin:/bin"),
+                &workspace,
+                &sb_home,
+                &sb_tmp,
+                &[],
+                &[],
+                &[],
+                18080,
+                true,
+            )
+            .unwrap();
+            let caps_interactive = build_capability_set(&interactive).unwrap();
+            assert!(
+                caps_interactive
+                    .fs_capabilities()
+                    .iter()
+                    .any(|c| c.resolved == dev_tty
+                        && c.is_file
+                        && c.access == AccessMode::ReadWrite),
+                "/dev/tty ReadWrite must be granted in interactive mode"
+            );
+        }
     }
 
     #[test]
@@ -1037,6 +1254,7 @@ mod tests {
             &[],
             &[],
             0,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, RuntimeError::InvalidSpec(_)));

@@ -26,18 +26,21 @@ const DENIED_EXACT_ENV_KEYS: &[&str] = &[
     "CDPATH",
     "ENV",
     "GCONV_PATH",
+    "GLIBC_TUNABLES",
     "GLOBIGNORE",
     "HOSTALIASES",
     "IFS",
     "LOCALDOMAIN",
     "LOCPATH",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PERL5LIB",
     "PERL5OPT",
     "PS4",
     "PYTHONHOME",
     "PYTHONPATH",
     "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
     "RES_OPTIONS",
     "RUBYLIB",
     "RUBYOPT",
@@ -45,8 +48,9 @@ const DENIED_EXACT_ENV_KEYS: &[&str] = &[
     "ZDOTDIR",
 ];
 
-/// Environment variable prefixes denied because they control dynamic linking.
-const DENIED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_"];
+/// Environment variable prefixes denied because they control dynamic linking
+/// or shell function injection.
+const DENIED_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_"];
 
 /// Environment variable names managed exclusively by the runtime to enforce
 /// sandbox-local temporary and home directories (RFC-002 `OQ-03`).

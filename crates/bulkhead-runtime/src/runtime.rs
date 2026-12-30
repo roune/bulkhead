@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ use crate::fd::{clear_cloexec_async_signal_safe, create_cloexec_pipe};
 use crate::launcher::{LauncherConfig, build_reexec_args, check_platform_support};
 use crate::profile::{PathValidationContext, validate_and_plan_profile, validate_program_name};
 use crate::pty::{PtyProxy, allocate_pty};
+#[cfg(target_os = "linux")]
+use crate::seccomp_proxy::{SECCOMP_HANDOFF_ACK, SeccompProxyMediator, extract_child_fd};
 
 /// Monotonic per-process counter guaranteeing unique sandbox session directory
 /// names across concurrent spawns.
@@ -212,22 +214,32 @@ impl NonoRuntime {
             &spec.extra_writes,
             &[],
             spec.proxy_port,
+            spec.interactive,
         )?;
 
-        let launcher_cfg = LauncherConfig::from_profile(
+        let mut launcher_cfg = LauncherConfig::from_profile(
             spec.program,
             spec.args,
             validation_ctx.host_home.clone(),
             &profile,
             spec.interactive,
         );
-        let config_bytes = launcher_cfg.to_json_bytes()?;
 
-        // 5. Create CLOEXEC pipe for LauncherConfig; only the spawned child
-        //    clears FD_CLOEXEC on `read_fd` inside an async-signal-safe
-        //    `pre_exec` hook (zero allocations, zero multi-threaded FD leaks).
+        // 5. Create CLOEXEC pipes for LauncherConfig (and on Linux, seccomp
+        //    notify handoff). Only the spawned child clears FD_CLOEXEC on its
+        //    specific pipe ends inside an async-signal-safe `pre_exec` hook.
         let (config_read_fd, config_write_fd) = create_cloexec_pipe()?;
         let config_read_raw = config_read_fd.as_raw_fd();
+
+        #[cfg(target_os = "linux")]
+        let (handoff_r, handoff_w, ack_r, ack_w) = {
+            let (hr, hw) = create_cloexec_pipe()?;
+            let (ar, aw) = create_cloexec_pipe()?;
+            launcher_cfg.seccomp_handoff_fds = Some((hw.as_raw_fd(), ar.as_raw_fd()));
+            (hr, hw, ar, aw)
+        };
+
+        let config_bytes = launcher_cfg.to_json_bytes()?;
 
         // 6. Prepare tokio::process::Command with scrubbed environment.
         let mut cmd = Command::new(&launcher_exe);
@@ -271,54 +283,164 @@ impl NonoRuntime {
             None
         };
 
-        attach_config_fd_pre_exec(&mut cmd, config_read_raw);
+        #[cfg(target_os = "linux")]
+        attach_inherited_fds_pre_exec(
+            &mut cmd,
+            [config_read_raw, handoff_w.as_raw_fd(), ack_r.as_raw_fd()],
+        );
+        #[cfg(not(target_os = "linux"))]
+        attach_inherited_fds_pre_exec(&mut cmd, [config_read_raw]);
 
         // 7. Spawn the single-threaded re-exec launcher.
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             RuntimeError::LaunchFailed(format!(
                 "failed to spawn re-exec launcher '{}': {e}",
                 launcher_exe.display()
             ))
         })?;
 
-        // Parent closes its copy of the read end immediately so the child sees
-        // EOF as soon as the writer finishes and closes `config_write_fd`.
+        // Parent closes its copies of child-side pipe ends immediately.
         drop(config_read_fd);
+        #[cfg(target_os = "linux")]
+        {
+            drop(handoff_w);
+            drop(ack_r);
+        }
 
-        let pid = child.id().ok_or_else(|| {
-            RuntimeError::LaunchFailed("spawned launcher exited before PID was recorded".to_owned())
-        })?;
+        let Some(pid) = child.id() else {
+            let _ = child.wait().await;
+            return Err(RuntimeError::LaunchFailed(
+                "spawned launcher exited before PID was recorded".to_owned(),
+            ));
+        };
 
         // Feed the serialized LauncherConfig over the pipe asynchronously so
         // large configs never block on OS pipe buffer limits.
         tokio::task::spawn_blocking(move || {
             let mut writer = std::fs::File::from(config_write_fd);
-            let _ = writer.write_all(&config_bytes);
+            if let Err(err) = writer.write_all(&config_bytes) {
+                tracing::warn!(%err, "failed writing serialized LauncherConfig to child pipe");
+            }
         });
 
-        // Start PTY proxy forwarding if interactive.
+        // 8. On Linux, complete seccomp-notify handoff before returning so
+        //    loopback destination-IP confinement and AF_UNIX mediation are
+        //    active before the target executable runs.
+        #[cfg(target_os = "linux")]
+        let mut seccomp_mediator =
+            match complete_linux_seccomp_handoff(pid, handoff_r, ack_w, spec.proxy_port).await {
+                Ok(mediator) => Some(mediator),
+                Err(err) => {
+                    kill_and_reap_child(pid, &mut child).await;
+                    return Err(err);
+                }
+            };
+
+        // 9. Start PTY proxy forwarding if interactive. If starting fails,
+        //    terminate and reap the child before dropping `session_guard`.
         let pty_proxy = match allocated_pty {
-            Some(master) => Some(PtyProxy::start(master, spec.activity_observer)?),
+            Some(master) => match PtyProxy::start(master, spec.activity_observer) {
+                Ok(proxy) => Some(proxy),
+                Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref mut m) = seccomp_mediator {
+                        m.shutdown();
+                    }
+                    kill_and_reap_child(pid, &mut child).await;
+                    return Err(err);
+                }
+            },
             None => None,
         };
 
         // Transfer session directory ownership to the child reaper actor so it
         // persists until the child has been reaped.
         let reaper_session_guard = session_guard.disarm_and_clone();
-        let handle = spawn_child_actor(pid, child, pty_proxy, reaper_session_guard);
+        let handle = spawn_child_actor(
+            pid,
+            child,
+            pty_proxy,
+            #[cfg(target_os = "linux")]
+            seccomp_mediator,
+            reaper_session_guard,
+        );
 
         Ok(Box::new(handle) as Box<dyn SandboxHandle>)
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn complete_linux_seccomp_handoff(
+    pid: u32,
+    handoff_r: std::os::fd::OwnedFd,
+    ack_w: std::os::fd::OwnedFd,
+    proxy_port: u16,
+) -> Result<SeccompProxyMediator, RuntimeError> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::io::Read;
+    use std::os::fd::AsFd;
+
+    // Wait up to 5 seconds for the child launcher to install the seccomp
+    // proxy filter and write its raw notify FD number over `handoff_r`.
+    let child_notify_raw = tokio::task::spawn_blocking(move || -> Result<RawFd, RuntimeError> {
+        let mut fds = [PollFd::new(handoff_r.as_fd(), PollFlags::POLLIN)];
+        let timeout = PollTimeout::from(5000u16);
+        let ready = poll(&mut fds, timeout).map_err(|e| {
+            RuntimeError::LaunchFailed(format!("poll on seccomp handoff pipe failed: {e}"))
+        })?;
+        if ready == 0 {
+            return Err(RuntimeError::LaunchFailed(
+                "timed out waiting for launcher seccomp-notify handoff".to_owned(),
+            ));
+        }
+
+        let mut reader = std::fs::File::from(handoff_r);
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).map_err(|e| {
+            RuntimeError::LaunchFailed(format!(
+                "launcher exited before completing seccomp-notify handoff: {e}"
+            ))
+        })?;
+        Ok(i32::from_ne_bytes(buf) as RawFd)
+    })
+    .await
+    .map_err(|e| RuntimeError::LaunchFailed(format!("seccomp handoff task panicked: {e}")))??;
+
+    let notify_fd = extract_child_fd(pid, child_notify_raw)?;
+    let mut mediator = SeccompProxyMediator::start(notify_fd, proxy_port)?;
+
+    // Signal the child launcher that the mediator is active and it may close
+    // its notify FD and proceed to `exec()`.
+    let mut ack_writer = std::fs::File::from(ack_w);
+    if let Err(err) = ack_writer.write_all(&[SECCOMP_HANDOFF_ACK]) {
+        mediator.shutdown();
+        return Err(RuntimeError::LaunchFailed(format!(
+            "failed sending seccomp handoff ack to launcher: {err}"
+        )));
+    }
+    drop(ack_writer);
+
+    Ok(mediator)
+}
+
+async fn kill_and_reap_child(pid: u32, child: &mut tokio::process::Child) {
+    let _ = kill_process_tree(pid);
+    let _ = child.wait().await;
+}
+
 #[allow(unsafe_code)]
-fn attach_config_fd_pre_exec(cmd: &mut Command, config_read_raw: i32) {
-    // SAFETY: The closure executes ONLY `clear_cloexec_async_signal_safe`,
-    // which calls `libc::fcntl(fd, F_SETFD, 0)` — strictly POSIX
-    // async-signal-safe, zero heap allocations, zero locks. No `nono` or
-    // sandbox logic ever runs inside `pre_exec`.
+fn attach_inherited_fds_pre_exec<const N: usize>(cmd: &mut Command, fds: [RawFd; N]) {
+    // SAFETY: The closure executes ONLY `clear_cloexec_async_signal_safe`
+    // (`libc::fcntl(fd, F_SETFD, 0)`) on a fixed stack array of raw FDs—
+    // strictly POSIX async-signal-safe, zero heap allocations, zero locks.
+    // No `nono` or sandbox logic ever runs inside `pre_exec`.
     unsafe {
-        cmd.pre_exec(move || clear_cloexec_async_signal_safe(config_read_raw));
+        cmd.pre_exec(move || {
+            for fd in fds {
+                clear_cloexec_async_signal_safe(fd)?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -384,6 +506,7 @@ fn spawn_child_actor(
     pid: u32,
     mut child: tokio::process::Child,
     mut pty_proxy: Option<PtyProxy>,
+    #[cfg(target_os = "linux")] mut seccomp_mediator: Option<SeccompProxyMediator>,
     _session_guard: SessionDirGuard,
 ) -> NonoSandboxHandle {
     let (kill_tx, mut kill_rx) = mpsc::channel::<oneshot::Sender<Result<(), RuntimeError>>>(8);
@@ -433,11 +556,20 @@ fn spawn_child_actor(
             }
         };
 
-        // Tear down PTY proxy and restore host termios as soon as child exits.
+        // Tear down PTY proxy (restoring host termios) and seccomp mediator
+        // as soon as child exits.
         if let Some(ref mut pty) = pty_proxy {
             pty.shutdown();
         }
         drop(pty_proxy);
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ref mut mediator) = seccomp_mediator {
+                mediator.shutdown();
+            }
+            drop(seccomp_mediator);
+        }
 
         // Close kill_rx and publish final exit status to all waiters.
         kill_rx.close();
@@ -464,6 +596,8 @@ fn exit_status_to_sandbox_exit(status: ExitStatus) -> SandboxExit {
 /// Signaling both the process group and the direct PID covers both headless
 /// children (whose `pgid == pid` via `process_group(0)`) and interactive
 /// children during the brief startup window before `setsid()` completes.
+/// Both operations must succeed or observe `ESRCH` (already exited) so genuine
+/// `EPERM` failures are never swallowed.
 fn kill_process_tree(pid: u32) -> Result<(), RuntimeError> {
     let raw_pid = i32::try_from(pid).map_err(|_| {
         RuntimeError::TerminationFailed(format!("pid {pid} exceeds POSIX pid_t range"))
@@ -473,11 +607,10 @@ fn kill_process_tree(pid: u32) -> Result<(), RuntimeError> {
     let pg_res = killpg(nix_pid, Signal::SIGKILL);
     let proc_res = kill(nix_pid, Signal::SIGKILL);
 
-    // Succeed if either succeeded or the process/group already exited (ESRCH).
     let pg_ok = matches!(pg_res, Ok(()) | Err(nix::errno::Errno::ESRCH));
     let proc_ok = matches!(proc_res, Ok(()) | Err(nix::errno::Errno::ESRCH));
 
-    if pg_ok || proc_ok {
+    if pg_ok && proc_ok {
         return Ok(());
     }
 
@@ -501,6 +634,13 @@ fn ensure_private_dir_owned_by_self(dir: &Path) -> Result<(), RuntimeError> {
                     "sandbox root '{}' is owned by uid {}, expected uid {expected_uid}",
                     dir.display(),
                     meta.uid()
+                )));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err(RuntimeError::LaunchFailed(format!(
+                    "sandbox root '{}' has overly permissive mode {:o} (expected 0700)",
+                    dir.display(),
+                    meta.mode() & 0o777
                 )));
             }
             Ok(())
@@ -586,6 +726,7 @@ impl Drop for SessionDirGuard {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
 
     use bulkhead_core::{RunId, SecretValue, SessionId};
     use tempfile::TempDir;
@@ -619,6 +760,20 @@ mod tests {
     fn runtime_name_is_nono_and_dyn_compatible() {
         let rt: Box<dyn Runtime> = Box::new(NonoRuntime::new());
         assert_eq!(rt.name(), "nono");
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_world_or_group_accessible_mode() {
+        let tmp = TempDir::new().unwrap();
+        let bad = tmp.path().join("shared_root");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = ensure_private_dir_owned_by_self(&bad).unwrap_err();
+        assert!(matches!(err, RuntimeError::LaunchFailed(_)));
+
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir_owned_by_self(&bad).unwrap();
     }
 
     #[tokio::test]

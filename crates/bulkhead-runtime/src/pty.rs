@@ -5,27 +5,29 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle as ThreadJoinHandle;
 
 use bulkhead_core::{RuntimeError, TurnActivityObserver};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{OpenptyResult, openpty};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
-use tokio::task::JoinHandle;
+use tokio::task::JoinHandle as TokioJoinHandle;
 
-use crate::fd::set_cloexec;
+use crate::fd::{create_cloexec_pipe, set_cloexec};
 
 /// Bracketed-paste start escape sequence (`ESC [ 2 0 0 ~`).
 const PASTE_START: &[u8] = b"\x1b[200~";
 /// Bracketed-paste end escape sequence (`ESC [ 2 0 1 ~`).
 const PASTE_END: &[u8] = b"\x1b[201~";
 
-/// Streaming byte scanner that counts human submit events (`\r` or `\n` outside
-/// bracketed paste `\x1b[200~ ... \x1b[201~`) across arbitrary read chunk
-/// boundaries (RFC-006 §6.2).
+/// Streaming byte scanner that counts human submit events (`\r`, `\n`, or
+/// coalesced `\r\n` outside bracketed paste `\x1b[200~ ... \x1b[201~`) across
+/// arbitrary read chunk boundaries (RFC-006 §6.2).
 #[derive(Debug, Default)]
 pub struct BracketedPasteEnterParser {
     in_paste: bool,
     pending_esc: Vec<u8>,
+    last_was_cr: bool,
 }
 
 impl BracketedPasteEnterParser {
@@ -52,12 +54,14 @@ impl BracketedPasteEnterParser {
                     if self.pending_esc.len() == target.len() {
                         self.in_paste = !self.in_paste;
                         self.pending_esc.clear();
+                        self.last_was_cr = false;
                     }
                     continue;
                 }
                 // Escape sequence diverged; inspect any buffered bytes after
                 // the leading ESC in case a new ESC or CR/LF arrived.
                 let buffered = std::mem::take(&mut self.pending_esc);
+                self.last_was_cr = false;
                 for &rem in &buffered[1..] {
                     submits += self.process_plain_byte(rem);
                 }
@@ -72,12 +76,24 @@ impl BracketedPasteEnterParser {
 
     fn process_plain_byte(&mut self, b: u8) -> usize {
         if b == 0x1b {
+            self.last_was_cr = false;
             self.pending_esc.push(b);
             return 0;
         }
-        if !self.in_paste && (b == b'\r' || b == b'\n') {
+        if self.in_paste {
+            self.last_was_cr = false;
+            return 0;
+        }
+        if b == b'\r' {
+            self.last_was_cr = true;
             return 1;
         }
+        if b == b'\n' {
+            let was_cr = self.last_was_cr;
+            self.last_was_cr = false;
+            return usize::from(!was_cr);
+        }
+        self.last_was_cr = false;
         0
     }
 }
@@ -125,8 +141,8 @@ impl Drop for TermiosGuard {
 pub struct AllocatedPty {
     /// Master end retained by the parent supervisor (`FD_CLOEXEC` set).
     pub master: OwnedFd,
-    /// Slave end handed to the child's stdio and dropped in the parent after
-    /// `spawn()`.
+    /// Slave end (`FD_CLOEXEC` set; `dup2` onto FD 0/1/2 clears `FD_CLOEXEC` in
+    /// the child while preventing leaks to concurrent spawns in the parent).
     pub slave: OwnedFd,
 }
 
@@ -139,13 +155,14 @@ impl fmt::Debug for AllocatedPty {
     }
 }
 
-/// Allocates a dedicated PTY pair with `FD_CLOEXEC` set on the master FD and
+/// Allocates a dedicated PTY pair with `FD_CLOEXEC` set on both ends and
 /// mirrors the host TTY window size if stdin is a TTY.
 pub fn allocate_pty() -> Result<AllocatedPty, RuntimeError> {
     let OpenptyResult { master, slave } = openpty(None, None).map_err(|e| {
         RuntimeError::LaunchFailed(format!("failed to allocate interactive PTY: {e}"))
     })?;
     set_cloexec(&master)?;
+    set_cloexec(&slave)?;
     let _ = copy_host_winsize_to(master.as_fd());
     Ok(AllocatedPty { master, slave })
 }
@@ -174,18 +191,25 @@ pub fn attach_controlling_tty_in_child() -> Result<(), RuntimeError> {
     Ok(())
 }
 
-/// Active interactive PTY proxy owning the host raw-mode guard and background
-/// forwarding tasks.
+/// Active interactive PTY proxy owning the host raw-mode guard, `poll(2)`
+/// wakeup pipes, and stoppable forwarding threads/tasks.
+///
+/// Uses dedicated `poll(2)`-multiplexed OS threads with wakeup pipes rather
+/// than blocking `tokio::task::spawn_blocking` reads so `shutdown()` unblocks
+/// immediately on child exit without hanging Tokio `Runtime::drop()` or
+/// stealing host keystrokes.
 pub struct PtyProxy {
-    stop: Arc<AtomicBool>,
+    wakeup_writers: Vec<OwnedFd>,
+    threads: Vec<ThreadJoinHandle<()>>,
+    async_tasks: Vec<TokioJoinHandle<()>>,
     _termios: Option<TermiosGuard>,
-    tasks: Vec<JoinHandle<()>>,
 }
 
 impl fmt::Debug for PtyProxy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PtyProxy")
-            .field("active_tasks", &self.tasks.len())
+            .field("active_threads", &self.threads.len())
+            .field("active_async_tasks", &self.async_tasks.len())
             .finish()
     }
 }
@@ -199,8 +223,9 @@ impl PtyProxy {
         observer: Option<Arc<dyn TurnActivityObserver>>,
     ) -> Result<Self, RuntimeError> {
         let termios = TermiosGuard::enter_raw_if_tty()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tasks = Vec::new();
+        let mut wakeup_writers = Vec::new();
+        let mut threads = Vec::new();
+        let mut async_tasks = Vec::new();
 
         // Duplicate master FD (with CLOEXEC) for independent reader/writer/resize
         // handles without sharing mutable file references across threads.
@@ -214,94 +239,75 @@ impl PtyProxy {
         })?;
         set_cloexec(&master_write)?;
 
-        // 1. PTY master -> host stdout.
-        let stop_out = Arc::clone(&stop);
-        tasks.push(tokio::task::spawn_blocking(move || {
-            let mut reader = std::fs::File::from(master_read);
-            let mut stdout = io::stdout();
-            let mut buf = [0u8; 4096];
-            while !stop_out.load(Ordering::Acquire) {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        }));
+        // 1. PTY master -> host stdout (poll-multiplexed with wakeup pipe).
+        let (out_wake_r, out_wake_w) = create_cloexec_pipe()?;
+        wakeup_writers.push(out_wake_w);
+        threads.push(
+            std::thread::Builder::new()
+                .name("bulkhead-pty-out".to_owned())
+                .spawn(move || {
+                    forward_pty_output(master_read, out_wake_r);
+                })
+                .map_err(|e| {
+                    RuntimeError::LaunchFailed(format!("failed spawning PTY output thread: {e}"))
+                })?,
+        );
 
         // 2. Host stdin -> PTY master (only when host stdin is a TTY; non-TTY
         // interactive spawns in tests/CI skip reading host stdin).
         if is_tty(io::stdin().as_fd()) {
-            let stop_in = Arc::clone(&stop);
-            tasks.push(tokio::task::spawn_blocking(move || {
-                let mut writer = std::fs::File::from(master_write);
-                let mut stdin = io::stdin();
-                let mut parser = BracketedPasteEnterParser::new();
-                let mut buf = [0u8; 1024];
-                while !stop_in.load(Ordering::Acquire) {
-                    match stdin.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let chunk = &buf[..n];
-                            if let Some(ref obs) = observer {
-                                for _ in 0..parser.feed(chunk) {
-                                    obs.on_human_submit();
-                                }
-                            }
-                            if writer.write_all(chunk).is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            }));
+            let (in_wake_r, in_wake_w) = create_cloexec_pipe()?;
+            wakeup_writers.push(in_wake_w);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("bulkhead-pty-in".to_owned())
+                    .spawn(move || {
+                        forward_tty_stdin(master_write, in_wake_r, observer);
+                    })
+                    .map_err(|e| {
+                        RuntimeError::LaunchFailed(format!("failed spawning PTY input thread: {e}"))
+                    })?,
+            );
 
             // 3. Forward SIGWINCH to PTY master.
             if let Ok(mut sigwinch) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
             {
-                let stop_winch = Arc::clone(&stop);
-                tasks.push(tokio::spawn(async move {
-                    while !stop_winch.load(Ordering::Acquire) {
-                        if sigwinch.recv().await.is_none() {
-                            break;
-                        }
+                async_tasks.push(tokio::spawn(async move {
+                    while sigwinch.recv().await.is_some() {
                         let _ = copy_host_winsize_to(master.as_fd());
                     }
                 }));
             }
         } else {
-            // Keep master alive until stop so the slave does not receive SIGHUP
-            // prematurely while the child runs.
-            let stop_hold = Arc::clone(&stop);
-            tasks.push(tokio::spawn(async move {
-                while !stop_hold.load(Ordering::Acquire) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                drop(master);
-                drop(master_write);
+            // Retain `master` and `master_write` until `shutdown()` aborts this
+            // future so the slave does not receive premature SIGHUP while the
+            // child runs in non-TTY interactive tests.
+            async_tasks.push(tokio::spawn(async move {
+                let _hold = (master, master_write);
+                std::future::pending::<()>().await;
             }));
         }
 
         Ok(Self {
-            stop,
+            wakeup_writers,
+            threads,
+            async_tasks,
             _termios: termios,
-            tasks,
         })
     }
 
-    /// Signals forwarding tasks to stop and aborts async tasks cleanly.
+    /// Wakes all `poll(2)` forwarding threads immediately via their wakeup
+    /// pipes, aborts async tasks, and joins the I/O threads cleanly.
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        for handle in self.tasks.drain(..) {
+        // Closing wakeup write ends immediately triggers POLLHUP on each
+        // reader thread's wakeup pipe, unblocking `poll(2)`.
+        self.wakeup_writers.clear();
+        for handle in self.async_tasks.drain(..) {
             handle.abort();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -309,6 +315,109 @@ impl PtyProxy {
 impl Drop for PtyProxy {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn forward_pty_output(master_read: OwnedFd, wakeup_r: OwnedFd) {
+    let mut reader = std::fs::File::from(master_read);
+    let mut stdout = io::stdout();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let (ev_out, ev_wake) = {
+            let mut fds = [
+                PollFd::new(reader.as_fd(), PollFlags::POLLIN),
+                PollFd::new(wakeup_r.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => (fds[0].revents(), fds[1].revents()),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
+            }
+        };
+
+        if let Some(ev) = ev_out
+            && ev.contains(PollFlags::POLLIN)
+        {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+
+        if let Some(ev) = ev_out
+            && ev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+        {
+            break;
+        }
+        if let Some(ev) = ev_wake
+            && !ev.is_empty()
+        {
+            break;
+        }
+    }
+}
+
+fn forward_tty_stdin(
+    master_write: OwnedFd,
+    wakeup_r: OwnedFd,
+    observer: Option<Arc<dyn TurnActivityObserver>>,
+) {
+    let mut writer = std::fs::File::from(master_write);
+    let mut stdin = io::stdin();
+    let mut parser = BracketedPasteEnterParser::new();
+    let mut buf = [0u8; 1024];
+
+    loop {
+        let (ev_in, ev_wake) = {
+            let mut fds = [
+                PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+                PollFd::new(wakeup_r.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut fds, PollTimeout::NONE) {
+                Ok(_) => (fds[0].revents(), fds[1].revents()),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
+            }
+        };
+
+        // Exit immediately if shutdown was signaled before consuming any
+        // additional host keystrokes.
+        if let Some(ev) = ev_wake
+            && !ev.is_empty()
+        {
+            break;
+        }
+
+        if let Some(ev) = ev_in {
+            if ev.contains(PollFlags::POLLIN) {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        if let Some(ref obs) = observer {
+                            for _ in 0..parser.feed(chunk) {
+                                obs.on_human_submit();
+                            }
+                        }
+                        if writer.write_all(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if ev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
+                break;
+            }
+        }
     }
 }
 
@@ -350,10 +459,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parser_counts_enter_outside_bracketed_paste() {
+    fn parser_counts_enter_and_coalesces_crlf_outside_bracketed_paste() {
         let mut p = BracketedPasteEnterParser::new();
         assert_eq!(p.feed(b"hello\r"), 1);
         assert_eq!(p.feed(b"world\n"), 1);
+        assert_eq!(p.feed(b"crlf\r\n"), 1);
+        // Split CRLF across chunks also coalesces to 1 submit.
+        assert_eq!(p.feed(b"split\r"), 1);
+        assert_eq!(p.feed(b"\n"), 0);
+        // Two consecutive LF count as 2 submits.
+        assert_eq!(p.feed(b"\n\n"), 2);
         assert_eq!(p.feed(b"no enter"), 0);
     }
 
@@ -377,9 +492,11 @@ mod tests {
     }
 
     #[test]
-    fn allocate_pty_sets_cloexec_on_master() {
+    fn allocate_pty_sets_cloexec_on_both_master_and_slave() {
         let pty = allocate_pty().unwrap();
-        let flags = nix::fcntl::fcntl(&pty.master, nix::fcntl::FcntlArg::F_GETFD).unwrap();
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let master_flags = nix::fcntl::fcntl(&pty.master, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        let slave_flags = nix::fcntl::fcntl(&pty.slave, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert_ne!(master_flags & libc::FD_CLOEXEC, 0);
+        assert_ne!(slave_flags & libc::FD_CLOEXEC, 0);
     }
 }

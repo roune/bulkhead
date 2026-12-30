@@ -1,7 +1,8 @@
 //! End-to-end conformance harness (`harness = false`) verifying the
 //! single-threaded `--internal-sandbox-exec` re-exec launcher, FD sweep,
-//! environment scrubbing, Phase 2 process-group termination, and kernel-level
-//! `nono` network/DNS/filesystem isolation.
+//! environment scrubbing, Phase 2 process-group descendant termination,
+//! interactive PTY `/dev/tty` lifecycle, and kernel-level `nono`
+//! network/DNS/AF_UNIX/filesystem isolation.
 //!
 //! Because `main()` runs single-threaded before constructing the Tokio runtime,
 //! this test binary serves as both the multi-threaded Tokio supervisor and its
@@ -13,6 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -22,14 +24,19 @@ use bulkhead_runtime::{
     HeadlessStdio, NonoRuntime, NonoRuntimeConfig, check_platform_support, sweep_fds_from,
     try_run_reexec_entrypoint,
 };
-use nix::fcntl::{FcntlArg, fcntl};
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 const PROBE_FD_SWEEP_FLAG: &str = "--probe-fd-sweep";
 const PROBE_SANDBOX_FLAG: &str = "--probe-sandbox";
-const PROBE_SLEEP_FLAG: &str = "--probe-sleep";
+const PROBE_SLEEP_TREE_FLAG: &str = "--probe-sleep-tree";
+const PROBE_SLEEP_LEAF_FLAG: &str = "--probe-sleep-leaf";
+const PROBE_INTERACTIVE_TTY_FLAG: &str = "--probe-interactive-tty";
+
+const HOST_SECRET_ENV_KEY: &str = "BULKHEAD_TEST_HOST_SECRET";
 
 fn main() -> ExitCode {
     // 1. Production single-threaded re-exec launcher entrypoint — MUST run
@@ -49,12 +56,23 @@ fn main() -> ExitCode {
         match mode {
             PROBE_FD_SWEEP_FLAG => return run_fd_sweep_probe(&args[2..]),
             PROBE_SANDBOX_FLAG => return run_sandbox_probes(&args[2..]),
-            PROBE_SLEEP_FLAG => {
+            PROBE_SLEEP_TREE_FLAG => return run_sleep_tree_probe(&args[2..]),
+            PROBE_SLEEP_LEAF_FLAG => {
                 std::thread::sleep(Duration::from_secs(60));
                 return ExitCode::SUCCESS;
             }
+            PROBE_INTERACTIVE_TTY_FLAG => return run_interactive_tty_probe(&args[2..]),
             _ => {}
         }
+    }
+
+    // Set a host secret canary in the supervisor environment BEFORE spawning
+    // any Tokio worker threads so `std::env::set_var` is strictly
+    // single-threaded (zero POSIX/Rust-2024 UB).
+    // SAFETY: Process is still single-threaded prior to building the Tokio runtime.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var(HOST_SECRET_ENV_KEY, "super-secret-host-token");
     }
 
     // 3. Supervisor test runner: initialize a multi-threaded Tokio runtime
@@ -86,7 +104,7 @@ fn run_fd_sweep_probe(args: &[String]) -> ExitCode {
     };
 
     // Confirm the FD was actually inherited open before the sweep.
-    if is_fd_open(leaked_fd) != Ok(true) {
+    if is_fd_open(leaked_fd).ok() != Some(true) {
         eprintln!("expected leaked_fd {leaked_fd} to be open before sweep");
         return ExitCode::from(3);
     }
@@ -97,12 +115,12 @@ fn run_fd_sweep_probe(args: &[String]) -> ExitCode {
     }
 
     // Confirm the FD is now closed (EBADF), while stdin/stdout/stderr remain open.
-    if is_fd_open(leaked_fd) != Ok(false) {
+    if is_fd_open(leaked_fd).ok() != Some(false) {
         eprintln!("leaked_fd {leaked_fd} remained open after sweep_fds_from(3)");
         return ExitCode::from(5);
     }
     for stdio_fd in [0, 1, 2] {
-        if is_fd_open(stdio_fd) != Ok(true) {
+        if is_fd_open(stdio_fd).ok() != Some(true) {
             eprintln!("stdio fd {stdio_fd} was unexpectedly closed");
             return ExitCode::from(6);
         }
@@ -111,16 +129,81 @@ fn run_fd_sweep_probe(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn is_fd_open(fd: RawFd) -> Result<bool, nix::errno::Errno> {
-    // SAFETY: `fcntl(F_GETFD)` is a read-only kernel check on whether `fd` is
-    // open in the current process descriptor table.
-    #[allow(unsafe_code)]
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-    match fcntl(borrowed, FcntlArg::F_GETFD) {
-        Ok(_) => Ok(true),
-        Err(nix::errno::Errno::EBADF) => Ok(false),
-        Err(e) => Err(e),
+/// Checks whether `fd` is currently open without constructing a `BorrowedFd`
+/// (which requires the FD to already be open as a Rust safety invariant).
+#[allow(unsafe_code)]
+fn is_fd_open(fd: RawFd) -> Result<bool, std::io::Error> {
+    // SAFETY: `libc::fcntl(fd, F_GETFD)` safely queries the kernel FD table
+    // and returns `-1` with `EBADF` for closed descriptors.
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if rc >= 0 {
+        return Ok(true);
     }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EBADF) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// Spawns a grandchild sleeping process in the same PGID, records its PID in
+/// `args[0]`, and sleeps so the supervisor can verify `handle.kill()` terminates
+/// the entire process group.
+fn run_sleep_tree_probe(args: &[String]) -> ExitCode {
+    let Some(pid_file) = args.first() else {
+        eprintln!("missing pid_file argument");
+        return ExitCode::from(2);
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("current_exe failed inside sleep tree probe");
+        return ExitCode::from(3);
+    };
+    let mut grandchild = match Command::new(exe).arg(PROBE_SLEEP_LEAF_FLAG).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("failed to spawn grandchild sleep process: {err}");
+            return ExitCode::from(4);
+        }
+    };
+    let gpid = grandchild.id();
+    let tmp_pid_file = format!("{pid_file}.tmp");
+    if let Err(err) = fs::write(&tmp_pid_file, gpid.to_string())
+        .and_then(|()| fs::rename(&tmp_pid_file, pid_file))
+    {
+        eprintln!("failed writing grandchild pid file: {err}");
+        let _ = grandchild.kill();
+        return ExitCode::from(5);
+    }
+    let _ = grandchild.wait();
+    ExitCode::SUCCESS
+}
+
+/// Verifies interactive PTY mode: `/dev/tty` is openable read-write (bound to
+/// the child's private PTY slave via `setsid()` + `TIOCSCTTY`) and writes a
+/// sentinel into workspace.
+fn run_interactive_tty_probe(args: &[String]) -> ExitCode {
+    let Some(marker_path) = args.first() else {
+        eprintln!("missing marker_path");
+        return ExitCode::from(2);
+    };
+    match OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        Ok(mut tty) => {
+            if let Err(err) = tty.write_all(b"pty-ok\r\n") {
+                eprintln!("writing to /dev/tty failed: {err}");
+                return ExitCode::from(3);
+            }
+        }
+        Err(err) => {
+            eprintln!("opening /dev/tty RW failed inside interactive sandbox: {err}");
+            return ExitCode::from(4);
+        }
+    }
+    if let Err(err) = fs::write(marker_path, "tty-verified") {
+        eprintln!("writing marker failed: {err}");
+        return ExitCode::from(5);
+    }
+    ExitCode::SUCCESS
 }
 
 /// Runs inside the live `nono` sandbox and verifies every negative and positive
@@ -128,7 +211,7 @@ fn is_fd_open(fd: RawFd) -> Result<bool, nix::errno::Errno> {
 fn run_sandbox_probes(args: &[String]) -> ExitCode {
     if args.len() != 7 {
         eprintln!(
-            "usage: {PROBE_SANDBOX_FLAG} <proxy_port> <workspace> <audit_dir> <ssh_file> <aws_file> <host_home> <leaked_fd>"
+            "usage: {PROBE_SANDBOX_FLAG} <proxy_port> <workspace> <audit_dir> <host_sentinel> <unix_sock> <host_home> <leaked_fd>"
         );
         return ExitCode::from(2);
     }
@@ -136,20 +219,34 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
     let proxy_port: u16 = args[0].parse().expect("valid proxy_port");
     let workspace = PathBuf::from(&args[1]);
     let audit_dir = PathBuf::from(&args[2]);
-    let ssh_file = PathBuf::from(&args[3]);
-    let aws_file = PathBuf::from(&args[4]);
+    let host_sentinel = PathBuf::from(&args[3]);
+    let unix_sock = PathBuf::from(&args[4]);
     let host_home = PathBuf::from(&args[5]);
     let leaked_fd: RawFd = args[6].parse().expect("valid leaked_fd");
 
     let mut failures: Vec<String> = Vec::new();
 
-    // 1. Direct IPv4 TCP egress must be kernel-blocked.
-    let ipv4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
-    match TcpStream::connect_timeout(&ipv4_target, Duration::from_millis(500)) {
+    // 1a. Direct IPv4 TCP egress to external port 443 must be kernel-blocked.
+    let ipv4_443 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+    match TcpStream::connect_timeout(&ipv4_443, Duration::from_millis(500)) {
         Ok(_) => failures.push("direct IPv4 TCP 1.1.1.1:443 unexpectedly succeeded".to_owned()),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
         Err(err) => failures.push(format!(
-            "direct IPv4 TCP failed with unexpected error (expected PermissionDenied): {err}"
+            "direct IPv4 TCP 1.1.1.1:443 failed with unexpected error (expected PermissionDenied): {err}"
+        )),
+    }
+
+    // 1b. Direct IPv4 TCP egress to an EXTERNAL IP on the EXACT `proxy_port`
+    //     must ALSO be blocked (proves Linux seccomp-notify + macOS Seatbelt
+    //     confine TCP strictly to loopback, closing the Landlock port-only gap).
+    let ipv4_same_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), proxy_port);
+    match TcpStream::connect_timeout(&ipv4_same_port, Duration::from_millis(500)) {
+        Ok(_) => failures.push(format!(
+            "direct IPv4 TCP 1.1.1.1:{proxy_port} unexpectedly succeeded"
+        )),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+        Err(err) => failures.push(format!(
+            "direct IPv4 TCP 1.1.1.1:{proxy_port} failed with unexpected error (expected PermissionDenied): {err}"
         )),
     }
 
@@ -195,7 +292,19 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         }
     }
 
-    // 4. OS resolver getaddrinfo("example.com", 80) must be blocked
+    // 4. Ungranted AF_UNIX socket connect must be kernel-blocked.
+    match UnixStream::connect(&unix_sock) {
+        Ok(_) => failures.push(format!(
+            "AF_UNIX connect to '{}' unexpectedly succeeded",
+            unix_sock.display()
+        )),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+        Err(err) => failures.push(format!(
+            "AF_UNIX connect failed with unexpected error (expected PermissionDenied): {err}"
+        )),
+    }
+
+    // 5. OS resolver getaddrinfo("example.com", 80) must be blocked
     //    (closes macOS /var/run/mDNSResponder covert channel via .block_dns()
     //    and blocks Linux UDP/53 + resolver sockets).
     if let Ok(mut addrs) = ("example.com", 80u16).to_socket_addrs()
@@ -206,21 +315,35 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         ));
     }
 
-    // 5. Host ~/.ssh and ~/.aws reads must be blocked.
-    for (label, path) in [("~/.ssh", &ssh_file), ("~/.aws", &aws_file)] {
-        match fs::read_to_string(path) {
+    // 6. Host outside-workspace sentinel read AND existing ~/.ssh / ~/.aws
+    //    reads must be blocked (never mutating real user dotfiles).
+    match fs::read_to_string(&host_sentinel) {
+        Ok(_) => failures.push(format!(
+            "reading host sentinel '{}' unexpectedly succeeded",
+            host_sentinel.display()
+        )),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+        Err(err) => failures.push(format!(
+            "reading host sentinel failed with unexpected error (expected PermissionDenied): {err}"
+        )),
+    }
+    for rel in [".ssh", ".aws"] {
+        let dir = host_home.join(rel);
+        match fs::read_dir(&dir) {
             Ok(_) => failures.push(format!(
-                "reading {label} ('{}') unexpectedly succeeded",
-                path.display()
+                "listing host '~/{rel}' ('{}') unexpectedly succeeded",
+                dir.display()
             )),
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+            Err(err)
+                if err.kind() == ErrorKind::PermissionDenied
+                    || err.kind() == ErrorKind::NotFound => {}
             Err(err) => failures.push(format!(
-                "reading {label} failed with unexpected error (expected PermissionDenied): {err}"
+                "listing host '~/{rel}' failed with unexpected error: {err}"
             )),
         }
     }
 
-    // 6. Out-of-band audit_state_dir reads and writes must both be blocked.
+    // 7. Out-of-band audit_state_dir reads and writes must both be blocked.
     let audit_sentinel = audit_dir.join("audit.jsonl");
     match fs::read_to_string(&audit_sentinel) {
         Ok(_) => {
@@ -239,10 +362,10 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         )),
     }
 
-    // 7. Environment hygiene: parent host secret must be scrubbed, allowed
+    // 8. Environment hygiene: parent host secret must be scrubbed, allowed
     //    placeholder from `secret_env` must be present, and HOME/TMPDIR must
     //    be sandbox-local.
-    if std::env::var_os("BULKHEAD_TEST_HOST_SECRET").is_some() {
+    if std::env::var_os(HOST_SECRET_ENV_KEY).is_some() {
         failures.push("parent host secret env var leaked into sandbox".to_owned());
     }
     match std::env::var("BULKHEAD_TEST_PLACEHOLDER") {
@@ -281,14 +404,14 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         failures.push(format!("writing inside sandbox TMPDIR failed: {e}"));
     }
 
-    // 8. Inherited leaked FD >= 3 must have been closed by sweep_fds_from(3).
-    if is_fd_open(leaked_fd) != Ok(false) {
+    // 9. Inherited leaked FD >= 3 must have been closed by sweep_fds_from(3).
+    if is_fd_open(leaked_fd).ok() != Some(false) {
         failures.push(format!(
             "inherited leaked_fd {leaked_fd} remained open inside sandbox"
         ));
     }
 
-    // 9. Positive filesystem controls: /dev/null RW + workspace RW.
+    // 10. Positive filesystem controls: /dev/null RW + workspace RW.
     match OpenOptions::new().read(true).write(true).open("/dev/null") {
         Ok(mut f) => {
             if let Err(e) = f.write_all(b"discard") {
@@ -302,7 +425,7 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         failures.push(format!("writing to workspace failed: {e}"));
     }
 
-    // 10. Positive network control: proxied TCP traffic to loopback
+    // 11. Positive network control: proxied TCP traffic to loopback
     //     127.0.0.1:<proxy_port> must succeed.
     let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), proxy_port);
     match TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(2)) {
@@ -346,6 +469,7 @@ async fn run_all_conformance_tests() -> Result<(), String> {
             );
             test_full_nono_sandbox_conformance().await?;
             test_phase2_kill_terminates_sandboxed_process_group().await?;
+            test_interactive_pty_lifecycle_and_dev_tty().await?;
         }
         Err(RuntimeError::Unsupported(reason)) => {
             println!(
@@ -419,20 +543,23 @@ async fn test_full_nono_sandbox_conformance() -> Result<(), String> {
     let tmp = TempDir::new().map_err(|e| e.to_string())?;
     let ws = tmp.path().join("workspace");
     let audit = tmp.path().join("audit");
+    let secret_host_dir = tmp.path().join("host_private");
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&secret_host_dir).map_err(|e| e.to_string())?;
     fs::write(audit.join("audit.jsonl"), "{\"seq\":1}\n").map_err(|e| e.to_string())?;
 
-    // Locate real host HOME and ensure sentinel files exist for negative
-    // controls (use real ~/.ssh and ~/.aws if present, otherwise create a
-    // temporary sentinel inside a subdirectory or verify non-accessible host
-    // paths).
+    let host_sentinel = secret_host_dir.join("host_secret.txt");
+    fs::write(&host_sentinel, "do-not-read").map_err(|e| e.to_string())?;
+
+    // Bind an ungranted AF_UNIX listener outside workspace to prove AF_UNIX
+    // connect is blocked.
+    let unix_sock_path = secret_host_dir.join("host.sock");
+    let _unix_listener = UnixListener::bind(&unix_sock_path)
+        .map_err(|e| format!("bind unix test socket failed: {e}"))?;
+
     let host_home =
         PathBuf::from(std::env::var_os("HOME").ok_or_else(|| "HOME env var not set".to_owned())?);
-    let ssh_dir = host_home.join(".ssh");
-    let aws_dir = host_home.join(".aws");
-    let created_ssh = ensure_test_sentinel_file(&ssh_dir, ".bulkhead-probe-sentinel")?;
-    let created_aws = ensure_test_sentinel_file(&aws_dir, ".bulkhead-probe-sentinel")?;
 
     // Bind a local loopback TCP echo proxy on an ephemeral port.
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -452,17 +579,8 @@ async fn test_full_nono_sandbox_conformance() -> Result<(), String> {
         }
     });
 
-    // Inject a host secret into the parent process env to verify `env_clear()`
-    // scrubs it before spawning `--internal-sandbox-exec`.
-    // SAFETY: No concurrent env mutations in this test function.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var("BULKHEAD_TEST_HOST_SECRET", "super-secret-host-token");
-    }
-
     // Open an intentionally non-CLOEXEC pipe FD in the parent to verify the
-    // single-threaded launcher's `sweep_fds_from(3)` closes leaked FDs before
-    // `Sandbox::apply_*` and `exec()`.
+    // single-threaded launcher's FD sweep closes leaked FDs before `exec()`.
     let (leaked_r, leaked_w) = nix::unistd::pipe().map_err(|e| format!("pipe failed: {e}"))?;
     let leaked_raw = leaked_r.as_raw_fd();
 
@@ -485,8 +603,8 @@ async fn test_full_nono_sandbox_conformance() -> Result<(), String> {
             proxy_port.to_string(),
             ws.to_string_lossy().into_owned(),
             audit.to_string_lossy().into_owned(),
-            created_ssh.path.to_string_lossy().into_owned(),
-            created_aws.path.to_string_lossy().into_owned(),
+            host_sentinel.to_string_lossy().into_owned(),
+            unix_sock_path.to_string_lossy().into_owned(),
             host_home.to_string_lossy().into_owned(),
             leaked_raw.to_string(),
         ],
@@ -521,8 +639,6 @@ async fn test_full_nono_sandbox_conformance() -> Result<(), String> {
     drop(leaked_r);
     drop(leaked_w);
     proxy_task.abort();
-    drop(created_ssh);
-    drop(created_aws);
 
     if exit.exit_code != Some(0) || exit.signal.is_some() {
         return Err(format!("sandbox probe exited non-zero: {exit:?}"));
@@ -543,6 +659,7 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
     let audit = tmp.path().join("audit");
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
+    let pid_file = ws.join("grandchild.pid");
 
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let sid = SessionId::parse("deadbeef").map_err(|e| e.to_string())?;
@@ -552,7 +669,10 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
         session_id: sid,
         run_id: run,
         program: exe.to_string_lossy().into_owned(),
-        args: vec![PROBE_SLEEP_FLAG.to_owned()],
+        args: vec![
+            PROBE_SLEEP_TREE_FLAG.to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ],
         workspace_dir: ws,
         extra_reads: Vec::new(),
         extra_writes: Vec::new(),
@@ -573,10 +693,24 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
     let handle = rt
         .spawn(spec)
         .await
-        .map_err(|e| format!("spawn sleep probe failed: {e}"))?;
+        .map_err(|e| format!("spawn sleep tree probe failed: {e}"))?;
 
-    // Give the launcher a brief moment to exec into sleep probe, then kill.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait up to 3 seconds for the sandboxed root to spawn its grandchild and
+    // publish the grandchild PID.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let grandchild_pid: i32 = loop {
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(parsed) = raw.trim().parse::<i32>()
+        {
+            break parsed;
+        }
+        if Instant::now() >= deadline {
+            let _ = handle.kill().await;
+            return Err("timed out waiting for grandchild pid file".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
     let t0 = Instant::now();
     handle
         .kill()
@@ -592,6 +726,22 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
     }
     if t0.elapsed() > Duration::from_secs(1) {
         return Err(format!("kill took too long: {:?}", t0.elapsed()));
+    }
+
+    // Confirm the grandchild process in the same PGID was also terminated.
+    let gpid_deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match kill(Pid::from_raw(grandchild_pid), None) {
+            Err(nix::errno::Errno::ESRCH) => break,
+            Ok(()) if Instant::now() < gpid_deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => {
+                return Err(format!(
+                    "grandchild pid {grandchild_pid} survived killpg SIGKILL: {other:?}"
+                ));
+            }
+        }
     }
 
     // Calling wait() and kill() again after reaping must be safe and idempotent.
@@ -612,43 +762,56 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
     Ok(())
 }
 
-struct SentinelGuard {
-    path: PathBuf,
-    created_file: bool,
-    created_dir: bool,
-    dir: PathBuf,
-}
+async fn test_interactive_pty_lifecycle_and_dev_tty() -> Result<(), String> {
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let ws = tmp.path().join("workspace");
+    let audit = tmp.path().join("audit");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
+    let marker = ws.join("tty_ok.txt");
 
-impl Drop for SentinelGuard {
-    fn drop(&mut self) {
-        if self.created_file {
-            let _ = fs::remove_file(&self.path);
-        }
-        if self.created_dir {
-            let _ = fs::remove_dir(&self.dir);
-        }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let sid = SessionId::parse("1234abcd").map_err(|e| e.to_string())?;
+    let run = RunId::new("20261230T070003Z", &sid).map_err(|e| e.to_string())?;
+
+    let spec = RuntimeSpec {
+        session_id: sid,
+        run_id: run,
+        program: exe.to_string_lossy().into_owned(),
+        args: vec![
+            PROBE_INTERACTIVE_TTY_FLAG.to_owned(),
+            marker.to_string_lossy().into_owned(),
+        ],
+        workspace_dir: ws,
+        extra_reads: Vec::new(),
+        extra_writes: Vec::new(),
+        audit_state_dir: audit,
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        proxy_port: 18082,
+        interactive: true,
+        activity_observer: None,
+    };
+
+    let rt = NonoRuntime::with_launcher_exe(exe);
+    let handle = rt
+        .spawn(spec)
+        .await
+        .map_err(|e| format!("interactive PTY spawn failed: {e}"))?;
+
+    let exit = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .map_err(|_| "interactive PTY wait timed out".to_owned())?
+        .map_err(|e| format!("interactive PTY wait failed: {e}"))?;
+
+    if exit.exit_code != Some(0) || exit.signal.is_some() {
+        return Err(format!("interactive PTY probe exited non-zero: {exit:?}"));
     }
-}
 
-fn ensure_test_sentinel_file(dir: &Path, filename: &str) -> Result<SentinelGuard, String> {
-    let created_dir = if !dir.exists() {
-        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        true
-    } else {
-        false
-    };
-    let path = dir.join(filename);
-    let created_file = if !path.exists() {
-        fs::write(&path, "sensitive-test-sentinel\n")
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        true
-    } else {
-        false
-    };
-    Ok(SentinelGuard {
-        path,
-        created_file,
-        created_dir,
-        dir: dir.to_path_buf(),
-    })
+    let content =
+        fs::read_to_string(&marker).map_err(|e| format!("interactive PTY marker missing: {e}"))?;
+    if content != "tty-verified" {
+        return Err(format!("unexpected interactive PTY marker: {content:?}"));
+    }
+    Ok(())
 }

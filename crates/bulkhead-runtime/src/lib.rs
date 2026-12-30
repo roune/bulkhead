@@ -34,6 +34,8 @@ pub mod launcher;
 pub mod profile;
 pub mod pty;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod seccomp_proxy;
 
 pub use env::{
     build_scrubbed_env, default_sandbox_path, is_denied_env_key, is_runtime_managed_env_key,

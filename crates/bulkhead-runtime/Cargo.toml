@@ -18,7 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 libc = "0.2"
-nix = { version = "0.31", features = ["fs", "process", "signal", "term"] }
+nix = { version = "0.31", features = ["fs", "poll", "process", "signal", "term", "user"] }
 tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 
