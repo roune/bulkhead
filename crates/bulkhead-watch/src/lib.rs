@@ -17,7 +17,7 @@ pub mod audit;
 
 pub use audit::{
     AuditFailureMode, AuditSinkConfig, AuditVerificationReport, AuditVerifyError,
-    AuditVerifyOptions, AuditWriterBackend, DEFAULT_CHANNEL_CAPACITY, FileAuditBackend,
-    JsonlAuditSink, compute_entry_hash, utc_timestamp_ms, verify_audit_log,
+    AuditVerifyOptions, AuditWriterBackend, DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_LINE_BYTES,
+    FileAuditBackend, JsonlAuditSink, compute_entry_hash, utc_timestamp_ms, verify_audit_log,
     verify_audit_log_with_options, verify_audit_reader,
 };

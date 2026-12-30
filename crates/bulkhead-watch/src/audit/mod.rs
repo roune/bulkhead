@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 pub use backend::{AuditWriterBackend, FileAuditBackend};
 pub use sink::{AuditFailureMode, AuditSinkConfig, DEFAULT_CHANNEL_CAPACITY, JsonlAuditSink};
 pub use verifier::{
-    AuditVerificationReport, AuditVerifyError, AuditVerifyOptions, verify_audit_log,
-    verify_audit_log_with_options, verify_audit_reader,
+    AuditVerificationReport, AuditVerifyError, AuditVerifyOptions, DEFAULT_MAX_LINE_BYTES,
+    verify_audit_log, verify_audit_log_with_options, verify_audit_reader,
 };
 
 /// Returns the current wall-clock UTC timestamp in milliseconds since the Unix

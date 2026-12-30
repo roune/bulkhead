@@ -428,6 +428,7 @@ async fn end_to_end_session_chain_verifies_cleanly_and_preserves_metadata() {
         expected_entries: Some(9),
         expected_tail_hash: Some(report.tail_hash.clone()),
         require_session_finished: true,
+        ..Default::default()
     };
     let strict_report =
         verify_audit_log_with_options(&log_path, &strict_opts).expect("strict verification");
@@ -1291,4 +1292,286 @@ async fn concurrent_tasks_produce_strictly_monotonic_verified_chain() {
     let report = verify_audit_log(&log_path).expect("concurrent chain valid");
     assert_eq!(report.entries, 200);
     assert_eq!(report.last_seq, 200);
+}
+
+#[tokio::test]
+async fn mid_queue_writer_fault_aborts_queued_commands_without_corrupting_log() {
+    let (handle, backend) = MockBackendHandle::new();
+    handle.set_stall_write_on(1);
+
+    let sink = JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(4)).expect("sink");
+    let _unblock = UnblockGuard {
+        handle: handle.clone(),
+    };
+
+    // Record #1 enters write_all and stalls.
+    sink.reserve()
+        .expect("reserve 1")
+        .commit(make_dns_event("stalled-fail-1.example", true));
+    handle.wait_until_stalled();
+
+    // Enqueue record #2 (via commit_and_wait) and an explicit flush() behind it
+    // while record #1 is still stalled in the writer.
+    let p2 = sink.reserve().expect("reserve 2");
+    let wait_rec2 = p2.commit_and_wait(make_dns_event("queued-never-written-2.example", true));
+
+    let sink_for_flush = sink.clone();
+    let wait_flush = tokio::spawn(async move { sink_for_flush.flush().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Release record #1 with EIO.
+    handle.release_stall(true);
+
+    let rec2_res = tokio::time::timeout(Duration::from_secs(2), wait_rec2)
+        .await
+        .expect("queued commit_and_wait must not hang");
+    assert!(matches!(rec2_res, Err(AuditError::SinkFaulted(_))));
+
+    let flush_res = tokio::time::timeout(Duration::from_secs(2), wait_flush)
+        .await
+        .expect("queued flush must not hang")
+        .expect("flush task join");
+    assert!(matches!(flush_res, Err(AuditError::SinkFaulted(_))));
+
+    // Record #2 must NEVER have been written after record #1 failed.
+    assert_eq!(handle.counts(), (1, 0, 0));
+    assert!(handle.snapshot_bytes().is_empty());
+    assert!(!sink.is_healthy());
+}
+
+#[tokio::test]
+async fn post_fault_permit_commit_is_dropped_and_on_fault_self_drop_does_not_deadlock() {
+    // Part A: pre-reserved permit.commit() called after fault must not panic or write.
+    {
+        let (handle, backend) = MockBackendHandle::new();
+        handle.set_fail_write_on(1);
+        let sink = JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(4)).expect("sink");
+        let pre_reserved = sink.reserve().expect("pre-reserve");
+
+        let err = sink
+            .record_and_wait(make_dns_event("trigger-eio.example", true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuditError::SinkFaulted(_)));
+
+        pre_reserved.commit(make_dns_event("post-fault-commit.example", true));
+        drop(sink);
+        assert_eq!(handle.counts(), (1, 0, 0));
+        assert!(handle.snapshot_bytes().is_empty());
+    }
+
+    // Part B: dropping the sole remaining JsonlAuditSink from inside on_fault
+    // executes SinkInner::drop on the writer thread itself without self-joining
+    // or deadlocking.
+    {
+        let (handle, backend) = MockBackendHandle::new();
+        handle.set_stall_write_on(1);
+
+        let sink_slot: Arc<Mutex<Option<JsonlAuditSink>>> = Arc::new(Mutex::new(None));
+        let slot_in_hook = Arc::clone(&sink_slot);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_slot = Arc::new(Mutex::new(Some(done_tx)));
+
+        let config = AuditSinkConfig::new(4).with_on_fault(move |_| {
+            let final_sink = slot_in_hook.lock().unwrap().take();
+            drop(final_sink);
+            if let Some(tx) = done_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        });
+
+        let sink = JsonlAuditSink::with_backend(backend, config).expect("sink");
+        let _unblock = UnblockGuard {
+            handle: handle.clone(),
+        };
+
+        // Enqueue record #1 and wait until the writer thread is stalled in write_all.
+        sink.reserve()
+            .expect("reserve 1")
+            .commit(make_dns_event("self-drop-eio.example", true));
+        handle.wait_until_stalled();
+
+        // Move the ONLY remaining JsonlAuditSink handle into `sink_slot` so
+        // `on_fault` holds strong count == 1 when it drops it on the writer thread.
+        *sink_slot.lock().unwrap() = Some(sink);
+
+        // Release stall with EIO -> writer thread runs on_fault -> SinkInner::drop
+        // runs on the writer thread and must skip self-join cleanly.
+        handle.release_stall(true);
+
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("on_fault self-drop must not deadlock")
+            .expect("on_fault must complete without panicking");
+    }
+}
+
+#[tokio::test]
+async fn drop_durability_syncs_only_when_dirty() {
+    // 1. Dirty drop (PageCache records committed without flush) executes 1 sync_data.
+    let (dirty_handle, dirty_backend) = MockBackendHandle::new();
+    {
+        let sink =
+            JsonlAuditSink::with_backend(dirty_backend, AuditSinkConfig::default()).expect("sink");
+        assert_eq!(sink.channel_capacity(), 256);
+        assert_eq!(sink.durability_default(), Durability::PageCache);
+
+        sink.record_and_wait(make_dns_event("dirty-1.example", true))
+            .await
+            .expect("record 1");
+        sink.record_and_wait(make_dns_event("dirty-2.example", true))
+            .await
+            .expect("record 2");
+        assert_eq!(dirty_handle.counts(), (2, 2, 0));
+    }
+    // Writer thread closed cleanly and performed final flush + sync_data.
+    assert_eq!(dirty_handle.counts(), (2, 3, 1));
+
+    // 2. Clean drop (already flushed) performs zero redundant sync_data on drop.
+    let (clean_handle, clean_backend) = MockBackendHandle::new();
+    {
+        let sink =
+            JsonlAuditSink::with_backend(clean_backend, AuditSinkConfig::default()).expect("sink");
+        sink.record_and_wait(make_dns_event("clean-1.example", true))
+            .await
+            .expect("record 1");
+        sink.flush().await.expect("flush");
+        assert_eq!(clean_handle.counts(), (1, 2, 1));
+    }
+    assert_eq!(clean_handle.counts(), (1, 2, 1));
+}
+
+#[tokio::test]
+async fn durability_default_disk_barrier_upgrades_all_records() {
+    let (handle, backend) = MockBackendHandle::new();
+    let config = AuditSinkConfig::default().with_durability_default(Durability::DiskBarrier);
+    let sink = JsonlAuditSink::with_backend(backend, config).expect("sink");
+    assert_eq!(sink.durability_default(), Durability::DiskBarrier);
+
+    sink.record_and_wait(make_dns_event("forced-barrier.example", true))
+        .await
+        .expect("record");
+    assert_eq!(handle.counts(), (1, 1, 1));
+
+    let bytes = handle.snapshot_bytes();
+    let line = std::str::from_utf8(&bytes).expect("utf8").trim_end();
+    let env: AuditEnvelope<AuditEvent> = serde_json::from_str(line).expect("parse envelope");
+    assert_eq!(env.payload.durability, Durability::DiskBarrier);
+}
+
+#[test]
+fn open_rejects_preexisting_directory() {
+    let dir = TestDir::new("existing-dir");
+    let sub = dir.file("already-a-dir");
+    fs::create_dir(&sub).expect("create subdir");
+
+    let err = JsonlAuditSink::open(&sub, AuditSinkConfig::default()).unwrap_err();
+    assert!(matches!(err, AuditError::IoFailed(_)));
+    assert!(sub.is_dir());
+}
+
+#[test]
+fn verifier_rejects_duplicate_keys_trailing_garbage_seq0_bad_genesis_and_post_finished_records() {
+    let genesis = Sha256Digest::genesis();
+    let payload = r#"{"kind":{"event":"session_finished"}}"#;
+    let hash1 = compute_entry_hash(1, &genesis, payload.as_bytes());
+    let valid_line1 = format!(
+        r#"{{"seq":1,"prev_hash":"{genesis}","entry_hash":"{hash1}","payload":{payload}}}"#
+    );
+
+    // 1. Duplicate top-level envelope key -> MalformedRecord.
+    let dup_key = format!(
+        r#"{{"seq":1,"seq":1,"prev_hash":"{genesis}","entry_hash":"{hash1}","payload":{payload}}}"#
+    );
+    assert!(matches!(
+        verify_audit_reader(
+            Cursor::new(format!("{dup_key}\n")),
+            &AuditVerifyOptions::default()
+        ),
+        Err(AuditVerifyError::MalformedRecord {
+            seq: 1,
+            line: 1,
+            ..
+        })
+    ));
+
+    // 2. Trailing garbage after valid JSON object -> MalformedRecord.
+    let trailing = format!("{valid_line1} trailing\n");
+    assert!(matches!(
+        verify_audit_reader(Cursor::new(trailing), &AuditVerifyOptions::default()),
+        Err(AuditVerifyError::MalformedRecord {
+            seq: 1,
+            line: 1,
+            ..
+        })
+    ));
+
+    // 3. seq == 0 at line 1 -> SeqMismatch { line: 1, expected: 1, actual: 0 }.
+    let hash0 = compute_entry_hash(0, &genesis, payload.as_bytes());
+    let seq0 = format!(
+        r#"{{"seq":0,"prev_hash":"{genesis}","entry_hash":"{hash0}","payload":{payload}}}"#
+    );
+    assert_eq!(
+        verify_audit_reader(
+            Cursor::new(format!("{seq0}\n")),
+            &AuditVerifyOptions::default()
+        ),
+        Err(AuditVerifyError::SeqMismatch {
+            line: 1,
+            expected: 1,
+            actual: 0,
+        })
+    );
+
+    // 4. Non-genesis prev_hash at seq == 1 -> PrevHashMismatch { seq: 1, .. }.
+    let bad_genesis = Sha256Digest::from_bytes([0xaa; 32]);
+    let bad_hash = compute_entry_hash(1, &bad_genesis, payload.as_bytes());
+    let non_genesis = format!(
+        r#"{{"seq":1,"prev_hash":"{bad_genesis}","entry_hash":"{bad_hash}","payload":{payload}}}"#
+    );
+    assert!(matches!(
+        verify_audit_reader(
+            Cursor::new(format!("{non_genesis}\n")),
+            &AuditVerifyOptions::default()
+        ),
+        Err(AuditVerifyError::PrevHashMismatch { seq: 1, .. })
+    ));
+
+    // 5. session_finished followed by another record -> report.session_finished == false
+    //    and rejected when require_session_finished == true.
+    let payload2 = r#"{"kind":{"event":"dns_query"}}"#;
+    let hash2 = compute_entry_hash(2, &hash1, payload2.as_bytes());
+    let line2 =
+        format!(r#"{{"seq":2,"prev_hash":"{hash1}","entry_hash":"{hash2}","payload":{payload2}}}"#);
+    let post_finished = format!("{valid_line1}\n{line2}\n");
+
+    let report = verify_audit_reader(Cursor::new(&post_finished), &AuditVerifyOptions::default())
+        .expect("chain itself is cryptographically valid");
+    assert_eq!(report.entries, 2);
+    assert!(!report.session_finished);
+
+    assert!(matches!(
+        verify_audit_reader(
+            Cursor::new(&post_finished),
+            &AuditVerifyOptions {
+                require_session_finished: true,
+                ..Default::default()
+            }
+        ),
+        Err(AuditVerifyError::TailAnchorMismatch { seq: 2, .. })
+    ));
+
+    // 6. Oversized line exceeding max_line_bytes -> MalformedRecord without unbounded allocation.
+    let oversized_opts = AuditVerifyOptions {
+        max_line_bytes: Some(64),
+        ..Default::default()
+    };
+    assert!(matches!(
+        verify_audit_reader(Cursor::new(format!("{valid_line1}\n")), &oversized_opts),
+        Err(AuditVerifyError::MalformedRecord {
+            seq: 1,
+            line: 1,
+            ..
+        })
+    ));
 }

@@ -1,8 +1,9 @@
 //! Streaming line-by-line `RawValue` SHA-256 hash-chain verifier
 //! (RFC-004 §6.1, RFC-006 §7.1).
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use bulkhead_core::{AuditError, Sha256Digest};
@@ -12,9 +13,17 @@ use thiserror::Error;
 
 use crate::audit::compute_entry_hash;
 
-/// Optional external-anchor and terminal-event assertions applied after
-/// verifying the local hash chain.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Default maximum byte length permitted for a single JSONL audit record during
+/// streaming verification (`16 MiB`), preventing unbounded heap growth on
+/// malformed or adversarial inputs lacking a newline terminator.
+pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum buffer capacity retained across lines during streaming verification.
+const MAX_RETAINED_LINE_BUF_BYTES: usize = 64 * 1024;
+
+/// Optional external-anchor, line-bound, and terminal-event assertions applied
+/// during hash-chain verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditVerifyOptions {
     /// If set, requires the verified log to contain exactly this many entries
     /// (detects whole-line tail truncation against `summary.json`).
@@ -24,6 +33,20 @@ pub struct AuditVerifyOptions {
     /// If `true`, requires the final record's payload to be a
     /// `session_finished` lifecycle event.
     pub require_session_finished: bool,
+    /// Optional upper bound on bytes per JSONL line (including `\n`). Defaults
+    /// to `Some(DEFAULT_MAX_LINE_BYTES)`.
+    pub max_line_bytes: Option<usize>,
+}
+
+impl Default for AuditVerifyOptions {
+    fn default() -> Self {
+        Self {
+            expected_entries: None,
+            expected_tail_hash: None,
+            require_session_finished: false,
+            max_line_bytes: Some(DEFAULT_MAX_LINE_BYTES),
+        }
+    }
 }
 
 /// Summary returned when an audit log passes full cryptographic chain
@@ -59,8 +82,8 @@ pub enum AuditVerifyError {
         detail: String,
     },
 
-    /// Record failed UTF-8 decoding, JSON syntax, strict envelope schema, or
-    /// payload object validation.
+    /// Record failed UTF-8 decoding, line-length bounds, JSON syntax, strict
+    /// envelope schema, or payload object validation.
     #[error("malformed audit record at seq {seq} (line {line}): {detail}")]
     MalformedRecord {
         /// Expected 1-based sequence number of the malformed record.
@@ -166,8 +189,8 @@ struct StrictRawEnvelope<'a> {
     payload: &'a RawValue,
 }
 
-/// Minimal forward-compatible probe inspecting only `payload.kind.event` on the
-/// final record to check whether the session recorded `session_finished`.
+/// Minimal forward-compatible probe inspecting only `payload.kind.event` on
+/// verified records to detect `session_finished`.
 #[derive(Deserialize)]
 struct PayloadKindProbe<'a> {
     #[serde(borrow)]
@@ -177,7 +200,58 @@ struct PayloadKindProbe<'a> {
 #[derive(Deserialize)]
 struct EventTagProbe<'a> {
     #[serde(borrow)]
-    event: std::borrow::Cow<'a, str>,
+    event: Cow<'a, str>,
+}
+
+enum LineRead {
+    Eof,
+    Line { ended_with_newline: bool },
+    LimitExceeded { limit: usize },
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: Option<usize>,
+) -> io::Result<LineRead> {
+    buf.clear();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+
+        if available.is_empty() {
+            return if buf.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line {
+                    ended_with_newline: false,
+                })
+            };
+        }
+
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+
+        if let Some(limit) = max_line_bytes {
+            if buf.len().saturating_add(take) > limit {
+                return Ok(LineRead::LimitExceeded { limit });
+            }
+        }
+
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+
+        if found_nl {
+            return Ok(LineRead::Line {
+                ended_with_newline: true,
+            });
+        }
+    }
 }
 
 /// Verifies an append-only JSONL audit log at `path` using default options
@@ -189,7 +263,7 @@ pub fn verify_audit_log(
 }
 
 /// Verifies an append-only JSONL audit log at `path` with additional
-/// external-anchor or terminal-event checks.
+/// external-anchor, line-bound, or terminal-event checks.
 pub fn verify_audit_log_with_options(
     path: impl AsRef<Path>,
     options: &AuditVerifyOptions,
@@ -220,109 +294,123 @@ pub fn verify_audit_reader<R: BufRead>(
     let mut last_payload_is_finished = false;
 
     loop {
-        line_buf.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line_buf)
+        let read_outcome = read_line_bounded(&mut reader, &mut line_buf, options.max_line_bytes)
             .map_err(|err| AuditVerifyError::Io(err.to_string()))?;
 
-        if bytes_read == 0 {
-            break;
-        }
-
-        line_no = line_no.saturating_add(1);
-        let Some(current_expected_seq) = expected_seq else {
-            return Err(AuditVerifyError::MalformedRecord {
-                seq: u64::MAX,
-                line: line_no,
-                detail: "audit log exceeds maximum u64 sequence number".to_owned(),
-            });
-        };
-
-        let Some(raw_line) = line_buf.strip_suffix(b"\n") else {
-            return Err(AuditVerifyError::TruncatedTail {
-                seq: current_expected_seq,
-                line: line_no,
-                detail: "unterminated trailing record (missing newline)".to_owned(),
-            });
-        };
-
-        let line_str =
-            std::str::from_utf8(raw_line).map_err(|err| AuditVerifyError::MalformedRecord {
-                seq: current_expected_seq,
-                line: line_no,
-                detail: format!("invalid UTF-8: {err}"),
-            })?;
-
-        if line_str.trim().is_empty() {
-            return Err(AuditVerifyError::MalformedRecord {
-                seq: current_expected_seq,
-                line: line_no,
-                detail: "unexpected empty line in audit log".to_owned(),
-            });
-        }
-
-        let envelope: StrictRawEnvelope<'_> = match serde_json::from_str(line_str) {
-            Ok(env) => env,
-            Err(err) => {
-                let at_eof = reader
-                    .fill_buf()
-                    .map_err(|io_err| AuditVerifyError::Io(io_err.to_string()))?
-                    .is_empty();
-                if at_eof && err.is_eof() {
-                    return Err(AuditVerifyError::TruncatedTail {
-                        seq: current_expected_seq,
-                        line: line_no,
-                        detail: format!("incomplete JSON record at EOF: {err}"),
-                    });
-                }
+        match read_outcome {
+            LineRead::Eof => break,
+            LineRead::LimitExceeded { limit } => {
+                line_no = line_no.saturating_add(1);
+                let current_expected_seq = expected_seq.unwrap_or(u64::MAX);
                 return Err(AuditVerifyError::MalformedRecord {
                     seq: current_expected_seq,
                     line: line_no,
-                    detail: err.to_string(),
+                    detail: format!("audit record exceeds maximum line length ({limit} bytes)"),
                 });
             }
-        };
+            LineRead::Line { ended_with_newline } => {
+                line_no = line_no.saturating_add(1);
+                let Some(current_expected_seq) = expected_seq else {
+                    return Err(AuditVerifyError::MalformedRecord {
+                        seq: u64::MAX,
+                        line: line_no,
+                        detail: "audit log exceeds maximum u64 sequence number".to_owned(),
+                    });
+                };
 
-        let raw_payload = envelope.payload.get();
-        if !raw_payload.starts_with('{') {
-            return Err(AuditVerifyError::MalformedRecord {
-                seq: current_expected_seq,
-                line: line_no,
-                detail: "audit envelope payload must be a JSON object".to_owned(),
-            });
+                if !ended_with_newline {
+                    return Err(AuditVerifyError::TruncatedTail {
+                        seq: current_expected_seq,
+                        line: line_no,
+                        detail: "unterminated trailing record (missing newline)".to_owned(),
+                    });
+                }
+
+                let raw_line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+                let line_str = std::str::from_utf8(raw_line).map_err(|err| {
+                    AuditVerifyError::MalformedRecord {
+                        seq: current_expected_seq,
+                        line: line_no,
+                        detail: format!("invalid UTF-8: {err}"),
+                    }
+                })?;
+
+                if line_str.trim().is_empty() {
+                    return Err(AuditVerifyError::MalformedRecord {
+                        seq: current_expected_seq,
+                        line: line_no,
+                        detail: "unexpected empty line in audit log".to_owned(),
+                    });
+                }
+
+                let envelope: StrictRawEnvelope<'_> = match serde_json::from_str(line_str) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        let at_eof = reader
+                            .fill_buf()
+                            .map_err(|io_err| AuditVerifyError::Io(io_err.to_string()))?
+                            .is_empty();
+                        if at_eof && err.is_eof() {
+                            return Err(AuditVerifyError::TruncatedTail {
+                                seq: current_expected_seq,
+                                line: line_no,
+                                detail: format!("incomplete JSON record at EOF: {err}"),
+                            });
+                        }
+                        return Err(AuditVerifyError::MalformedRecord {
+                            seq: current_expected_seq,
+                            line: line_no,
+                            detail: err.to_string(),
+                        });
+                    }
+                };
+
+                let raw_payload = envelope.payload.get();
+                if !raw_payload.starts_with('{') {
+                    return Err(AuditVerifyError::MalformedRecord {
+                        seq: current_expected_seq,
+                        line: line_no,
+                        detail: "audit envelope payload must be a JSON object".to_owned(),
+                    });
+                }
+
+                if envelope.seq != current_expected_seq {
+                    return Err(AuditVerifyError::SeqMismatch {
+                        line: line_no,
+                        expected: current_expected_seq,
+                        actual: envelope.seq,
+                    });
+                }
+
+                if envelope.prev_hash != expected_prev_hash {
+                    return Err(AuditVerifyError::PrevHashMismatch {
+                        seq: envelope.seq,
+                        expected: expected_prev_hash,
+                        actual: envelope.prev_hash,
+                    });
+                }
+
+                let computed =
+                    compute_entry_hash(envelope.seq, &envelope.prev_hash, raw_payload.as_bytes());
+                if envelope.entry_hash != computed {
+                    return Err(AuditVerifyError::EntryHashMismatch {
+                        seq: envelope.seq,
+                        expected: computed,
+                        actual: envelope.entry_hash,
+                    });
+                }
+
+                last_payload_is_finished = is_session_finished_payload(raw_payload);
+                last_seq = envelope.seq;
+                expected_prev_hash = envelope.entry_hash.clone();
+                last_hash = Some(envelope.entry_hash);
+                expected_seq = envelope.seq.checked_add(1);
+
+                if line_buf.capacity() > MAX_RETAINED_LINE_BUF_BYTES {
+                    line_buf = Vec::with_capacity(1024);
+                }
+            }
         }
-
-        if envelope.seq != current_expected_seq {
-            return Err(AuditVerifyError::SeqMismatch {
-                line: line_no,
-                expected: current_expected_seq,
-                actual: envelope.seq,
-            });
-        }
-
-        if envelope.prev_hash != expected_prev_hash {
-            return Err(AuditVerifyError::PrevHashMismatch {
-                seq: envelope.seq,
-                expected: expected_prev_hash,
-                actual: envelope.prev_hash,
-            });
-        }
-
-        let computed =
-            compute_entry_hash(envelope.seq, &envelope.prev_hash, raw_payload.as_bytes());
-        if envelope.entry_hash != computed {
-            return Err(AuditVerifyError::EntryHashMismatch {
-                seq: envelope.seq,
-                expected: computed,
-                actual: envelope.entry_hash,
-            });
-        }
-
-        last_payload_is_finished = is_session_finished_payload(raw_payload);
-        last_seq = envelope.seq;
-        expected_prev_hash = envelope.entry_hash.clone();
-        last_hash = Some(envelope.entry_hash);
-        expected_seq = envelope.seq.checked_add(1);
     }
 
     let Some(tail_hash) = last_hash else {
