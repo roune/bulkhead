@@ -1,7 +1,8 @@
 //! Non-overridable safety floors active in both `audit` and `enforce` modes
 //! (RFC-006 §3.1, §3.2, §8.1).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -114,8 +115,9 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
             (segs[7] & 0xff) as u8,
         ));
     }
-    // NAT64 well-known prefix `64:ff9b::/96`.
-    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+    // NAT64 well-known (`64:ff9b::/96`) and RFC 8215 local (`64:ff9b:1::/96`) prefixes.
+    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || segs[0..6] == [0x0064, 0xff9b, 0x0001, 0, 0, 0]
+    {
         return Some(Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             (segs[6] & 0xff) as u8,
@@ -262,7 +264,8 @@ pub fn is_loopback_host(canonical_host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(canonical_host);
-    if h.eq_ignore_ascii_case("localhost") || h.to_ascii_lowercase().ends_with(".localhost") {
+    let dns = h.strip_suffix('.').unwrap_or(h);
+    if dns.eq_ignore_ascii_case("localhost") || dns.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
     IpAddr::from_str(h).is_ok_and(is_loopback_ip)
@@ -696,7 +699,7 @@ fn parse_port(raw_port: &str, context: &str) -> Result<u16, PolicyError> {
     Ok(port)
 }
 
-const fn is_http_header_tchar(b: u8) -> bool {
+pub(crate) const fn is_http_header_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -1104,7 +1107,7 @@ pub fn validate_runtime_path_disjointness(
             ),
         });
     }
-    let resolved_state = canonicalize_or_lexical(state_dir);
+    let resolved_state = resolve_path_with_symlinks(state_dir, "safety-floor.audit-state-dir")?;
 
     for forbidden_root in [
         Path::new("/tmp"),
@@ -1114,7 +1117,8 @@ pub fn validate_runtime_path_disjointness(
         Path::new("/var/folders"),
         Path::new("/private/var/folders"),
     ] {
-        let resolved_root = canonicalize_or_lexical(forbidden_root);
+        let resolved_root =
+            resolve_path_with_symlinks(forbidden_root, "safety-floor.audit-state-dir")?;
         if paths_overlap(&resolved_state, &resolved_root) {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.audit-state-dir".to_owned(),
@@ -1137,7 +1141,7 @@ pub fn validate_runtime_path_disjointness(
                 ),
             });
         }
-        let resolved_sp = canonicalize_or_lexical(sp);
+        let resolved_sp = resolve_path_with_symlinks(sp, "safety-floor.sandbox-path")?;
         if paths_overlap(&resolved_state, &resolved_sp) {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.audit-state-dir".to_owned(),
@@ -1153,8 +1157,8 @@ pub fn validate_runtime_path_disjointness(
 }
 
 /// Runtime host-side `canonicalize()` validator for sandbox `extra_reads` /
-/// `extra_writes` paths (RFC-006 §3.1), catching symlinks such as
-/// `~/safe-link -> ~/.ssh` or `~/safe-link -> $HOME`.
+/// `extra_writes` paths (RFC-006 §3.1), catching symlinks (including dangling
+/// symlinks and `symlink/..` escapes) and ancestors/descendants of `$HOME`.
 pub fn validate_runtime_sandbox_extra_path(
     path: &Path,
     home_dir: Option<&Path>,
@@ -1165,7 +1169,7 @@ pub fn validate_runtime_sandbox_extra_path(
             detail: format!("sandbox extra path '{}' must be absolute", path.display()),
         });
     }
-    let resolved = canonicalize_or_lexical(path);
+    let resolved = resolve_path_with_symlinks(path, "safety-floor.sandbox-path")?;
     let resolved_str = resolved
         .to_str()
         .ok_or_else(|| PolicyError::SafetyFloorViolation {
@@ -1181,25 +1185,26 @@ pub fn validate_runtime_sandbox_extra_path(
                 "home_dir must be an absolute path".to_owned(),
             ));
         }
-        let resolved_home = canonicalize_or_lexical(home);
-        if resolved == resolved_home {
+        let resolved_home = resolve_path_with_symlinks(home, "safety-floor.sandbox-path")?;
+        let resolved_segs = normalized_normal_segments(&resolved);
+        let home_segs = normalized_normal_segments(&resolved_home);
+
+        if resolved_segs.len() <= home_segs.len()
+            && home_segs[..resolved_segs.len()] == resolved_segs[..]
+        {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.sandbox-path".to_owned(),
                 detail: format!(
-                    "sandbox extra path '{}' resolves to $HOME",
-                    resolved.display()
+                    "sandbox extra path '{}' equals or encompasses $HOME ('{}')",
+                    resolved.display(),
+                    resolved_home.display()
                 ),
             });
         }
-        if let Ok(rel) = resolved.strip_prefix(&resolved_home) {
-            let rel_segs: Vec<String> = rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(os) => os.to_str().map(str::to_owned),
-                    _ => None,
-                })
-                .collect();
-            let home_lp = LexicalPath::Home(rel_segs);
+        if resolved_segs.len() > home_segs.len()
+            && resolved_segs[..home_segs.len()] == home_segs[..]
+        {
+            let home_lp = LexicalPath::Home(resolved_segs[home_segs.len()..].to_vec());
             check_forbidden_extra_segments(&home_lp, "sandbox.extra_path")?;
         }
     }
@@ -1207,60 +1212,113 @@ pub fn validate_runtime_sandbox_extra_path(
     Ok(())
 }
 
-fn canonicalize_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    // Lexically resolve `.` and `..` first so `file_name()` never returns
-    // `None` on trailing `..` components when walking up to the deepest
-    // existing ancestor.
-    let lexical = normalize_lexical_pathbuf(path);
-    if let Ok(canon) = std::fs::canonicalize(&lexical) {
-        return canon;
-    }
-    let mut missing_suffix = Vec::new();
-    let mut cursor = lexical;
-    while !cursor.exists() {
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        missing_suffix.push(name.to_os_string());
-        if !cursor.pop() {
-            break;
-        }
-    }
-    let mut base = std::fs::canonicalize(&cursor).unwrap_or(cursor);
-    for seg in missing_suffix.into_iter().rev() {
-        base.push(seg);
-    }
-    normalize_lexical_pathbuf(&base)
+/// Maximum symlink indirections allowed before failing closed (POSIX `SYMLOOP_MAX`).
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Debug)]
+enum PendingComp {
+    Root,
+    Parent,
+    Normal(OsString),
 }
 
-fn normalize_lexical_pathbuf(path: &Path) -> PathBuf {
+/// Component-by-component POSIX path resolver that follows existing and
+/// dangling symlinks *before* evaluating subsequent `..` segments so
+/// `symlink/../nonexistent` and dangling symlinks cannot escape validation.
+fn resolve_path_with_symlinks(path: &Path, rule: &str) -> Result<PathBuf, PolicyError> {
+    let mut queue: VecDeque<PendingComp> = VecDeque::new();
+    push_path_components_back(path, &mut queue);
+
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
+            PendingComp::Root => {
+                out.clear();
+                out.push("/");
+            }
+            PendingComp::Parent => {
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
+            PendingComp::Normal(seg) => {
+                out.push(&seg);
+                match std::fs::symlink_metadata(&out) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(PolicyError::SafetyFloorViolation {
+                                rule: rule.to_owned(),
+                                detail: format!(
+                                    "symlink loop exceeded {MAX_SYMLINK_HOPS} hops while resolving '{}'",
+                                    path.display()
+                                ),
+                            });
+                        }
+                        let target = std::fs::read_link(&out).map_err(|err| {
+                            PolicyError::SafetyFloorViolation {
+                                rule: rule.to_owned(),
+                                detail: format!(
+                                    "failed to read symlink '{}' (fail-closed): {err}",
+                                    out.display()
+                                ),
+                            }
+                        })?;
+                        out.pop();
+                        let mut target_comps = Vec::new();
+                        collect_path_components(&target, &mut target_comps);
+                        for tc in target_comps.into_iter().rev() {
+                            queue.push_front(tc);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(PolicyError::SafetyFloorViolation {
+                            rule: rule.to_owned(),
+                            detail: format!(
+                                "failed to inspect path component '{}' (fail-closed): {err}",
+                                out.display()
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
-    out
+
+    Ok(out)
+}
+
+fn collect_path_components(path: &Path, dest: &mut Vec<PendingComp>) {
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => dest.push(PendingComp::Root),
+            Component::CurDir => {}
+            Component::ParentDir => dest.push(PendingComp::Parent),
+            Component::Normal(os) => dest.push(PendingComp::Normal(os.to_os_string())),
+        }
+    }
+}
+
+fn push_path_components_back(path: &Path, queue: &mut VecDeque<PendingComp>) {
+    let mut comps = Vec::new();
+    collect_path_components(path, &mut comps);
+    queue.extend(comps);
+}
+
+fn normalized_normal_segments(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| -> Vec<String> {
-        p.components()
-            .filter_map(|c| match c {
-                Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
-                _ => None,
-            })
-            .collect()
-    };
-    let sa = norm(a);
-    let sb = norm(b);
+    let sa = normalized_normal_segments(a);
+    let sb = normalized_normal_segments(b);
     let min_len = sa.len().min(sb.len());
     sa[..min_len] == sb[..min_len]
 }

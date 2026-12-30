@@ -178,7 +178,13 @@ fn normalize_path_inner(raw: &str, allow_trailing_slash: bool) -> Result<String,
         if seg.is_empty() {
             return Err(PathError::EmptySegment);
         }
-        if seg == "." || seg == ".." || seg.starts_with(".;") || seg.starts_with("..;") {
+        if seg == "."
+            || seg == ".."
+            || seg.starts_with(".;")
+            || seg.starts_with("..;")
+            || seg.starts_with(".%3B")
+            || seg.starts_with("..%3B")
+        {
             return Err(PathError::TraversalSegment);
         }
     }

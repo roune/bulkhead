@@ -3,6 +3,8 @@
 //! floors (RFC-004 §2, §5; RFC-006 §3.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::str::FromStr;
 
 use bulkhead_core::{
     CredentialSlot, Decision, DecisionReason, HttpMethod, PolicyDigests, PolicyEngine, PolicyError,
@@ -12,7 +14,9 @@ use bulkhead_core::{
 use crate::budget::BudgetManager;
 use crate::digest::compute_policy_digests;
 use crate::path::{PathError, normalize_and_validate_request_path, validate_local_prefix};
-use crate::safety::{canonicalize_request_host, is_metadata_host};
+use crate::safety::{
+    canonicalize_request_host, is_loopback_host, is_metadata_host, validate_ip_safety_floor,
+};
 use crate::schema::{
     CredentialTargetBinding, LargeBodyAction, PolicyConfig, RouteConfig, RouteTarget,
 };
@@ -369,6 +373,29 @@ impl PolicyEngine for CompiledPolicy {
                 status_code: 400,
             });
         };
+
+        // Stage 4a.2: Non-overridable non-public IP / loopback safety floor
+        // (active even in `mode = "audit"` per RFC-006 §3.2 #2).
+        let allow_loopback = self.config.sandbox.allow_loopback_upstream;
+        if let Ok(ip) = IpAddr::from_str(&canonical_host) {
+            if let Err(err) = validate_ip_safety_floor(ip, allow_loopback) {
+                let rule_id = match err {
+                    PolicyError::SafetyFloorViolation { rule, .. } => rule,
+                    _ => "safety-floor.ip-range".to_owned(),
+                };
+                return Ok(Decision::Deny {
+                    rule_id,
+                    reason: DecisionReason::PolicyDenied,
+                    status_code: 403,
+                });
+            }
+        } else if !allow_loopback && is_loopback_host(&canonical_host) {
+            return Ok(Decision::Deny {
+                rule_id: "safety-floor.loopback".to_owned(),
+                reason: DecisionReason::PolicyDenied,
+                status_code: 403,
+            });
+        }
 
         // Stage 4b: Fail-closed request path normalization & traversal defense
         // (hard-rejected even in audit so traversal/encoding bypasses never shadow-pass).

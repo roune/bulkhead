@@ -975,7 +975,7 @@ impl BudgetManager {
             |limit: &BudgetLimitConfig, used: u64, scope: BudgetScope, hits: &mut Vec<CapHit>| {
                 if let Some(max_b) = limit.max_egress_bytes {
                     let exceeded = if incoming > 0 {
-                        used.saturating_add(incoming) > max_b
+                        incoming > max_b.saturating_sub(used)
                     } else {
                         used >= max_b
                     };

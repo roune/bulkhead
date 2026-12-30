@@ -13,9 +13,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::path::{PathGlob, local_prefixes_conflict, validate_local_prefix};
 use crate::safety::{
-    CanonicalOrigin, LexicalPath, is_valid_env_var_name, parse_and_validate_origin,
-    validate_and_canonicalize_policy_host, validate_audit_state_dir, validate_env_pass,
-    validate_inject_header, validate_sandbox_extra_path,
+    CanonicalOrigin, LexicalPath, is_http_header_tchar, is_valid_env_var_name,
+    parse_and_validate_origin, validate_and_canonicalize_policy_host, validate_audit_state_dir,
+    validate_env_pass, validate_inject_header, validate_sandbox_extra_path,
 };
 
 /// Current declarative TOML schema version supported in v0.1.
@@ -770,10 +770,14 @@ fn validate_and_normalize(raw: RawPolicyFile) -> Result<PolicyConfig, PolicyErro
     // 2. [credentials]
     let mut credentials = BTreeMap::new();
     let mut credential_env_vars = BTreeSet::new();
+    let mut credential_file_paths: Vec<(CredentialSlot, LexicalPath)> = Vec::new();
     for (slot, raw_cred) in raw.credentials {
-        let cred = validate_credential(&slot, raw_cred)?;
+        let (cred, file_path) = validate_credential(&slot, raw_cred)?;
         if let Some(ref var) = cred.env_var_name {
             credential_env_vars.insert(var.clone());
+        }
+        if let Some(lp) = file_path {
+            credential_file_paths.push((slot.clone(), lp));
         }
         credentials.insert(slot, cred);
     }
@@ -788,6 +792,23 @@ fn validate_and_normalize(raw: RawPolicyFile) -> Result<PolicyConfig, PolicyErro
     let mut parsed_writes: Vec<LexicalPath> = Vec::with_capacity(raw.sandbox.extra_writes.len());
     for p in &raw.sandbox.extra_writes {
         parsed_writes.push(validate_sandbox_extra_path(p, "sandbox.extra_writes")?);
+    }
+
+    // Zero-secret isolation floor: no `file://` credential source may overlap
+    // any sandbox `extra_reads` or `extra_writes` path.
+    for (slot, cred_lp) in &credential_file_paths {
+        for granted in parsed_reads.iter().chain(parsed_writes.iter()) {
+            if cred_lp.overlaps(granted) {
+                return Err(PolicyError::SafetyFloorViolation {
+                    rule: "safety-floor.credential-file".to_owned(),
+                    detail: format!(
+                        "credentials.{slot}.source '{}' overlaps sandbox path '{}'",
+                        cred_lp.canonical_string(),
+                        granted.canonical_string()
+                    ),
+                });
+            }
+        }
     }
 
     let env_pass = validate_env_pass(&raw.sandbox.env_pass, &credential_env_vars)?;
@@ -903,7 +924,7 @@ fn validate_route_id(id: &str) -> Result<(), PolicyError> {
 fn validate_credential(
     slot: &CredentialSlot,
     raw: RawCredentialConfig,
-) -> Result<CredentialConfig, PolicyError> {
+) -> Result<(CredentialConfig, Option<LexicalPath>), PolicyError> {
     let Some((scheme_str, target)) = raw.source.split_once("://") else {
         return Err(PolicyError::InvalidConfig(format!(
             "credentials.{slot}.source must be a URI (env://, keychain://, or file://); literal secrets are forbidden"
@@ -915,7 +936,7 @@ fn validate_credential(
         )));
     }
 
-    let (canonical_source, source_scheme, env_var_name) = match scheme_str {
+    let (canonical_source, source_scheme, env_var_name, file_path) = match scheme_str {
         "env" => {
             if !is_valid_env_var_name(target) {
                 return Err(PolicyError::InvalidConfig(format!(
@@ -923,7 +944,12 @@ fn validate_credential(
                 )));
             }
             let var_name = target.to_owned();
-            (raw.source, CredentialSourceScheme::Env, Some(var_name))
+            (
+                raw.source,
+                CredentialSourceScheme::Env,
+                Some(var_name),
+                None,
+            )
         }
         "keychain" => {
             if target.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -931,7 +957,7 @@ fn validate_credential(
                     "credentials.{slot}.source keychain target contains disallowed characters"
                 )));
             }
-            (raw.source, CredentialSourceScheme::Keychain, None)
+            (raw.source, CredentialSourceScheme::Keychain, None, None)
         }
         "file" => {
             if target.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -950,6 +976,7 @@ fn validate_credential(
                 format!("file://{}", lp.canonical_string()),
                 CredentialSourceScheme::File,
                 None,
+                Some(lp),
             )
         }
         other => {
@@ -963,9 +990,9 @@ fn validate_credential(
 
     let scheme = match raw.scheme {
         Some(s) => {
-            if s.is_empty() || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b':') {
+            if s.is_empty() || !s.bytes().all(is_http_header_tchar) {
                 return Err(PolicyError::InvalidConfig(format!(
-                    "credentials.{slot}.scheme '{s}' is not a valid HTTP auth scheme token"
+                    "credentials.{slot}.scheme '{s}' is not a valid RFC 9110 HTTP auth scheme token"
                 )));
             }
             Some(s)
@@ -973,14 +1000,17 @@ fn validate_credential(
         None => None,
     };
 
-    Ok(CredentialConfig {
-        source: canonical_source,
-        source_scheme,
-        env_var_name,
-        inject_header,
-        scheme,
-        require_placeholder: raw.require_placeholder,
-    })
+    Ok((
+        CredentialConfig {
+            source: canonical_source,
+            source_scheme,
+            env_var_name,
+            inject_header,
+            scheme,
+            require_placeholder: raw.require_placeholder,
+        },
+        file_path,
+    ))
 }
 
 fn validate_routes(

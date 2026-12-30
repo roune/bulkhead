@@ -12,9 +12,9 @@ use bulkhead_core::{
 };
 use bulkhead_policy::{
     BudgetCheckRequest, BudgetOutcome, CompiledPolicy, PolicyConfig, canonicalize_request_host,
-    is_metadata_host, normalize_and_validate_request_path, validate_and_canonicalize_policy_host,
-    validate_ip_safety_floor, validate_runtime_path_disjointness,
-    validate_runtime_sandbox_extra_path,
+    is_loopback_host, is_metadata_host, normalize_and_validate_request_path,
+    validate_and_canonicalize_policy_host, validate_ip_safety_floor,
+    validate_runtime_path_disjointness, validate_runtime_sandbox_extra_path,
 };
 
 fn state(mode: PolicyMode) -> SessionState {
@@ -1161,4 +1161,331 @@ inject_openai_stream_usage = true
     // Semicolon matrix-parameter traversal segments rejected
     assert!(normalize_and_validate_request_path("/v1/..;/admin").is_err());
     assert!(normalize_and_validate_request_path("/v1/.;/admin").is_err());
+}
+
+// ===========================================================================
+// Round 2 Review Regression Tests (BLOCKER-1..5 & Non-Blocking #1..4)
+// ===========================================================================
+
+#[test]
+fn runtime_path_validators_catch_symlink_dotdot_dangling_symlinks_loops_and_home_ancestors() {
+    // Ancestor of non-standard $HOME and case-folded $HOME/.ssh must be rejected.
+    assert!(matches!(
+        validate_runtime_sandbox_extra_path(
+            Path::new("/srv/agents"),
+            Some(Path::new("/srv/agents/alice"))
+        ),
+        Err(PolicyError::SafetyFloorViolation { .. })
+    ));
+    assert!(matches!(
+        validate_runtime_sandbox_extra_path(
+            Path::new("/Volumes/Work/alice/.ssh/new"),
+            Some(Path::new("/Volumes/Work/Alice"))
+        ),
+        Err(PolicyError::SafetyFloorViolation { .. })
+    ));
+    // Non-forbidden subdir under non-standard $HOME is allowed.
+    assert!(
+        validate_runtime_sandbox_extra_path(
+            Path::new("/srv/agents/alice/toolchain"),
+            Some(Path::new("/srv/agents/alice"))
+        )
+        .is_ok()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/bulkhead-policy-r2-symlinks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Symlink + `..` escape into `$HOME/.ssh/new_key` (nonexistent leaf)
+        let fake_home = base.join("custom_home");
+        let ssh_sub = fake_home.join(".ssh/sub");
+        std::fs::create_dir_all(&ssh_sub).unwrap();
+        let link_into_ssh = fake_home.join("link");
+        symlink(&ssh_sub, &link_into_ssh).unwrap();
+        let escaped_key = link_into_ssh.join("../new_key");
+        assert!(matches!(
+            validate_runtime_sandbox_extra_path(&escaped_key, Some(&fake_home)),
+            Err(PolicyError::SafetyFloorViolation { .. })
+        ));
+
+        // 2. Dangling symlink pointing into `$HOME/.ssh/future`
+        let dangling_ssh = fake_home.join("dangling");
+        symlink(fake_home.join(".ssh/future"), &dangling_ssh).unwrap();
+        assert!(matches!(
+            validate_runtime_sandbox_extra_path(&dangling_ssh, Some(&fake_home)),
+            Err(PolicyError::SafetyFloorViolation { .. })
+        ));
+
+        // 3. Symlink + `..` audit-dir escape into `workspace/audit` (outside /tmp!)
+        let ws_sub = base.join("workspace/sub");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&ws_sub).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // Verify disjoint sibling under `out/` passes first!
+        assert!(
+            validate_runtime_path_disjointness(
+                &out_dir.join("clean_audit"),
+                &[&base.join("workspace")]
+            )
+            .is_ok()
+        );
+        let audit_link = out_dir.join("link");
+        symlink(&ws_sub, &audit_link).unwrap();
+        assert!(matches!(
+            validate_runtime_path_disjointness(
+                &audit_link.join("../audit"),
+                &[&base.join("workspace")]
+            ),
+            Err(PolicyError::SafetyFloorViolation { ref detail, .. })
+                if detail.contains("overlaps sandbox path")
+        ));
+
+        // 4. Dangling symlink for `state_dir` pointing into workspace
+        let dangling_audit = out_dir.join("dangling_audit");
+        symlink(base.join("workspace/future_audit"), &dangling_audit).unwrap();
+        assert!(matches!(
+            validate_runtime_path_disjointness(&dangling_audit, &[&base.join("workspace")]),
+            Err(PolicyError::SafetyFloorViolation { ref detail, .. })
+                if detail.contains("overlaps sandbox path")
+        ));
+
+        // 5. Symlink loop fails closed
+        let loop_a = out_dir.join("loop_a");
+        let loop_b = out_dir.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(matches!(
+            validate_runtime_sandbox_extra_path(&loop_a, Some(&fake_home)),
+            Err(PolicyError::SafetyFloorViolation { ref detail, .. })
+                if detail.contains("symlink loop")
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn policy_engine_hard_denies_non_public_ips_and_localhost_even_in_audit_mode() {
+    let default_engine = CompiledPolicy::from_toml_str(
+        r#"
+[policy]
+schema_version = 1
+id = "ip-floor-audit"
+version = "1.0.0"
+mode = "audit"
+"#,
+    )
+    .unwrap();
+    let audit = state(PolicyMode::Audit);
+    let enforce = state(PolicyMode::Enforce);
+
+    // Non-public IPs and localhost MUST be hard-denied (403) even in `mode = "audit"`
+    for host in [
+        "127.0.0.1",
+        "::1",
+        "localhost",
+        "sub.localhost",
+        "localhost.",
+        "10.0.0.1",
+        "169.254.1.1",
+        "0.0.0.0",
+        "0.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "100.64.0.1",
+        "64:ff9b:1::1",
+    ] {
+        let req = RequestMeta {
+            transport: TransportMode::PatternB,
+            method: HttpMethod::Get,
+            host: host.to_owned(),
+            port: Some(443),
+            path: "/".to_owned(),
+            local_prefix: None,
+            host_valid: true,
+            route_id: None,
+            traffic_class: TrafficClass::Unknown,
+            endpoint_role: None,
+            credential_slot: None,
+            placeholder_valid: None,
+            content_length: None,
+        };
+        for st in [&audit, &enforce] {
+            let dec = default_engine.evaluate(&req, st).unwrap();
+            assert!(
+                matches!(
+                    dec,
+                    Decision::Deny {
+                        reason: DecisionReason::PolicyDenied,
+                        status_code: 403,
+                        ..
+                    }
+                ),
+                "host '{host}' in mode {} must be hard-denied (not WouldDeny), got {dec:?}",
+                st.mode
+            );
+        }
+    }
+
+    // RFC 8215 local NAT64 embedding metadata triggers MetadataSsrf tripwire
+    assert!(is_metadata_host("64:ff9b:1::169.254.169.254"));
+    assert!(is_loopback_host("localhost."));
+    let nat64_meta = RequestMeta {
+        transport: TransportMode::PatternB,
+        method: HttpMethod::Get,
+        host: "[64:ff9b:1::169.254.169.254]".to_owned(),
+        port: Some(80),
+        path: "/latest/meta-data".to_owned(),
+        local_prefix: None,
+        host_valid: true,
+        route_id: None,
+        traffic_class: TrafficClass::Unknown,
+        endpoint_role: None,
+        credential_slot: None,
+        placeholder_valid: None,
+        content_length: None,
+    };
+    assert!(matches!(
+        default_engine.evaluate(&nat64_meta, &audit).unwrap(),
+        Decision::Tripwire {
+            kind: TripwireKind::MetadataSsrf,
+            ..
+        }
+    ));
+
+    // With allow_loopback_upstream = true, 127.0.0.1/localhost pass Stage 4a (WouldDeny
+    // when unallowlisted in audit), while 169.254.1.1/0.0.0.0/fe80::1 remain hard-denied!
+    let loopback_engine = CompiledPolicy::from_toml_str(
+        r#"
+[policy]
+schema_version = 1
+id = "loopback-audit"
+version = "1.0.0"
+mode = "audit"
+[sandbox]
+allow_loopback_upstream = true
+"#,
+    )
+    .unwrap();
+    for allowed_loopback in ["127.0.0.1", "localhost"] {
+        let req = RequestMeta {
+            transport: TransportMode::PatternB,
+            method: HttpMethod::Get,
+            host: allowed_loopback.to_owned(),
+            port: Some(8080),
+            path: "/".to_owned(),
+            local_prefix: None,
+            host_valid: true,
+            route_id: None,
+            traffic_class: TrafficClass::Unknown,
+            endpoint_role: None,
+            credential_slot: None,
+            placeholder_valid: None,
+            content_length: None,
+        };
+        assert!(matches!(
+            loopback_engine.evaluate(&req, &audit).unwrap(),
+            Decision::WouldDeny { .. }
+        ));
+    }
+    for still_blocked in ["169.254.1.1", "0.0.0.0", "fe80::1"] {
+        let req = RequestMeta {
+            transport: TransportMode::PatternB,
+            method: HttpMethod::Get,
+            host: still_blocked.to_owned(),
+            port: Some(80),
+            path: "/".to_owned(),
+            local_prefix: None,
+            host_valid: true,
+            route_id: None,
+            traffic_class: TrafficClass::Unknown,
+            endpoint_role: None,
+            credential_slot: None,
+            placeholder_valid: None,
+            content_length: None,
+        };
+        assert!(matches!(
+            loopback_engine.evaluate(&req, &audit).unwrap(),
+            Decision::Deny {
+                status_code: 403,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn rejects_file_credential_overlap_with_sandbox_and_encoded_matrix_traversal_and_bad_auth_scheme() {
+    // 1. file:// credential overlapping sandbox extra_reads / extra_writes (exact, ancestor, ~ vs /Users)
+    for (extra_field, extra_val, cred_src) in [
+        ("extra_reads", "/opt/secrets", "file:///opt/secrets/api.key"),
+        (
+            "extra_writes",
+            "/opt/secrets/api.key",
+            "file:///opt/secrets/api.key",
+        ),
+        (
+            "extra_reads",
+            "/opt/secrets/api.key/sub",
+            "file:///opt/secrets/api.key",
+        ),
+        (
+            "extra_reads",
+            "/Users/alice/.secrets",
+            "file://~/.secrets/api.key",
+        ),
+    ] {
+        let toml = format!(
+            r#"
+[policy]
+schema_version = 1
+id = "cred-file-overlap"
+version = "1.0.0"
+[sandbox]
+{extra_field} = ["{extra_val}"]
+[credentials]
+api = {{ source = "{cred_src}", inject_header = "x-api-key" }}
+"#
+        );
+        assert!(
+            matches!(
+                PolicyConfig::from_toml_str(&toml),
+                Err(PolicyError::SafetyFloorViolation { ref rule, .. })
+                    if rule == "safety-floor.credential-file"
+            ),
+            "expected credential-file overlap violation for {extra_field}={extra_val} vs {cred_src}"
+        );
+    }
+
+    // 2. Non-tchar auth scheme tokens rejected
+    for bad_scheme in ["Bearer,evil", "Bearer\"x", "Bearer\\x"] {
+        let toml = format!(
+            r#"
+[policy]
+schema_version = 1
+id = "bad-scheme"
+version = "1.0.0"
+[credentials]
+api = {{ source = "env://API_KEY", inject_header = "authorization", scheme = '{bad_scheme}' }}
+"#
+        );
+        assert!(
+            PolicyConfig::from_toml_str(&toml).is_err(),
+            "auth scheme '{bad_scheme}' must be rejected"
+        );
+    }
+
+    // 3. Percent-encoded matrix-parameter traversal rejected
+    for bad_path in ["/v1/..%3b/admin", "/v1/.%3b/admin", "/v1/..%3Bfoo/admin"] {
+        assert!(
+            normalize_and_validate_request_path(bad_path).is_err(),
+            "encoded matrix traversal '{bad_path}' must be rejected"
+        );
+    }
 }
