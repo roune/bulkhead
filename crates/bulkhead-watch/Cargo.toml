@@ -1,0 +1,22 @@
+[package]
+name = "bulkhead-watch"
+description = "Out-of-band fail-closed hash-chained JSONL audit sink, verifier, and session watch utilities for Bulkhead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bulkhead-core = { path = "../bulkhead-core" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
