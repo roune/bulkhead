@@ -59,12 +59,10 @@ impl PassiveUsageTee {
             Ok(enc) => enc,
             Err(status) => {
                 // Preserve any header-derived metadata (e.g., Gemini path model_id)
-                // while immediately disabling side-channel decompression.
-                let mut usage = tap.finish(false);
-                usage.status = status;
-                if usage.validate().is_err() {
-                    usage = TokenUsage::empty(status, usage.model_id);
-                }
+                // with guaranteed-zero counts while immediately disabling
+                // side-channel decompression.
+                let model_id = tap.finish(false).model_id;
+                let usage = TokenUsage::empty(status, model_id);
                 return Self {
                     decoder: BoundedStreamDecoder::disabled(usage, Some(status)),
                 };

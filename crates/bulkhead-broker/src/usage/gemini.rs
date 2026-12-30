@@ -13,11 +13,14 @@
 //! - `usageMetadata` on `streamGenerateContent?alt=sse` is **cumulative**
 //!   (overwrite on each chunk carrying it, never sum).
 
+use std::fmt;
+
 use bulkhead_core::{
     LlmUsageExtractor, LlmUsageTap, TokenUsage, UsageExtractionStatus, UsageFormat,
     UsageResponseMeta,
 };
 use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 
 use super::common::{
     BoundedJsonBuffer, ResponseBodyMode, classify_response_body_mode, finalize_validated_usage,
@@ -150,11 +153,60 @@ struct GeminiChunkEnvelope {
     usage_metadata: Option<GeminiRawUsage>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum GeminiJsonPayload {
-    Single(GeminiChunkEnvelope),
-    Array(Vec<GeminiChunkEnvelope>),
+/// O(1)-memory streaming fold over either a single Gemini JSON object `{...}`
+/// or a non-SSE JSON array `[{...}, {...}]`.
+///
+/// Avoids materializing a `Vec<GeminiChunkEnvelope>` or `serde::Content` tree
+/// when parsing hostile ~2 MiB arrays of empty objects.
+#[derive(Debug, Default)]
+struct GeminiJsonFold {
+    model_id: Option<String>,
+    last_usage: Option<GeminiRawUsage>,
+}
+
+impl GeminiJsonFold {
+    fn absorb(&mut self, item: GeminiChunkEnvelope) {
+        if let Some(m) = non_empty_string(item.model_version) {
+            self.model_id = Some(m);
+        }
+        if let Some(u) = item.usage_metadata {
+            if !u.is_empty() {
+                self.last_usage = Some(u);
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GeminiJsonFold {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FoldVisitor;
+
+        impl<'de> Visitor<'de> for FoldVisitor {
+            type Value = GeminiJsonFold;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Gemini JSON response object or array of response chunks")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let item =
+                    GeminiChunkEnvelope::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                let mut fold = GeminiJsonFold::default();
+                fold.absorb(item);
+                Ok(fold)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut fold = GeminiJsonFold::default();
+                while let Some(item) = seq.next_element::<GeminiChunkEnvelope>()? {
+                    fold.absorb(item);
+                }
+                Ok(fold)
+            }
+        }
+
+        deserializer.deserialize_any(FoldVisitor)
+    }
 }
 
 #[derive(Debug)]
@@ -297,40 +349,12 @@ impl LlmUsageTap for GeminiUsageTap {
                         fallback,
                     );
                 }
-                let Ok(payload) = serde_json::from_slice::<GeminiJsonPayload>(buf.as_bytes())
-                else {
+                let Ok(folded) = serde_json::from_slice::<GeminiJsonFold>(buf.as_bytes()) else {
                     return TokenUsage::empty(UsageExtractionStatus::ParseError, fallback);
                 };
 
-                let mut model_id: Option<String> = None;
-                let mut last_usage: Option<GeminiRawUsage> = None;
-                match payload {
-                    GeminiJsonPayload::Single(item) => {
-                        if let Some(m) = non_empty_string(item.model_version) {
-                            model_id = Some(m);
-                        }
-                        if let Some(u) = item.usage_metadata {
-                            if !u.is_empty() {
-                                last_usage = Some(u);
-                            }
-                        }
-                    }
-                    GeminiJsonPayload::Array(items) => {
-                        for item in items {
-                            if let Some(m) = non_empty_string(item.model_version) {
-                                model_id = Some(m);
-                            }
-                            if let Some(u) = item.usage_metadata {
-                                if !u.is_empty() {
-                                    last_usage = Some(u);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let model_id = model_id.or(fallback);
-                let Some(usage) = last_usage else {
+                let model_id = folded.model_id.or(fallback);
+                let Some(usage) = folded.last_usage else {
                     return TokenUsage::empty(
                         UsageExtractionStatus::MissingUpstreamUsage,
                         model_id,

@@ -1062,3 +1062,110 @@ fn corrupt_gzip_crc_zeros_partial_tokens_on_parse_error() {
     assert_eq!(usage.output_tokens, 0);
     assert_eq!(usage.model_id.as_deref(), Some("claude-sonnet-4-5"));
 }
+
+#[test]
+fn gemini_large_json_array_folds_in_constant_memory_without_amplification() {
+    // Hostile ~2 MiB JSON array of ~650k empty objects followed by a final chunk
+    // carrying usageMetadata. Streaming `GeminiJsonFold` parses it in O(1)
+    // auxiliary memory instead of materializing a ~112–165 MiB Vec/Content tree.
+    let mut payload = String::with_capacity(2 * 1024 * 1024);
+    payload.push('[');
+    for _ in 0..650_000 {
+        payload.push_str("{},");
+    }
+    payload.push_str(
+        r#"{"modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":300,"toolUsePromptTokenCount":50,"cachedContentTokenCount":100,"candidatesTokenCount":80,"thoughtsTokenCount":20}}]"#,
+    );
+    assert!(payload.len() < 2 * 1024 * 1024);
+
+    let extractor = GeminiUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("application/json"),
+        content_encoding: None,
+        request_path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+    };
+    let (usage, _, _) = run_tee_parity(&extractor, &meta, payload.as_bytes(), 32 * 1024, true);
+    assert_eq!(usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(usage.input_tokens, 350);
+    assert_eq!(usage.cache_read_tokens, 100);
+    assert_eq!(usage.output_tokens, 100);
+    assert_eq!(usage.reasoning_tokens, 20);
+    assert_eq!(usage.model_id.as_deref(), Some("gemini-2.5-pro"));
+}
+
+#[test]
+fn anthropic_oversized_message_start_before_message_delta_reports_tap_limit_exceeded() {
+    // If `message_start` exceeds 512 KiB and is skipped, a trailing
+    // `message_delta` carrying only `output_tokens` must NOT claim `Ok` with
+    // `input_tokens = 0`; it must report `TapLimitExceeded`.
+    let pad = "P".repeat(600 * 1024);
+    let sse = format!(
+        "data: {{\"type\":\"message_start\",\"pad\":\"{pad}\",\"message\":{{\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":5000,\"output_tokens\":1}}}}}}\n\n\
+         data: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":137}}}}\n\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    );
+
+    let extractor = AnthropicUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/messages",
+    };
+    let (usage, _, _) = run_tee_parity(&extractor, &meta, sse.as_bytes(), 8192, true);
+    assert_eq!(usage.status, UsageExtractionStatus::TapLimitExceeded);
+    assert_eq!(usage.output_tokens, 137);
+}
+
+#[test]
+fn large_ignored_sse_subvalues_borrow_raw_json_without_dom_materialization() {
+    // Build a ~480 KiB JSON array of 240,000 zeros (< 512 KiB line cap) inside
+    // an ignored SSE event's `message` / `response` field. Borrowing `RawValue`
+    // avoids allocating a ~16 MiB `serde_json::Value` DOM tree.
+    let mut big_arr = String::with_capacity(480_010);
+    big_arr.push('[');
+    for i in 0..240_000 {
+        if i > 0 {
+            big_arr.push(',');
+        }
+        big_arr.push('0');
+    }
+    big_arr.push(']');
+
+    let anthropic_sse = format!(
+        "data: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":200,\"output_tokens\":1}}}}}}\n\n\
+         data: {{\"type\":\"ping\",\"message\":{big_arr}}}\n\n\
+         data: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":55}}}}\n\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    let anthropic = AnthropicUsageExtractor::new();
+    let a_meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/messages",
+    };
+    let (a_usage, _, _) = run_tee_parity(&anthropic, &a_meta, anthropic_sse.as_bytes(), 8192, true);
+    assert_eq!(a_usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(a_usage.input_tokens, 200);
+    assert_eq!(a_usage.output_tokens, 55);
+
+    let responses_sse = format!(
+        "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}}}\n\n\
+         data: {{\"type\":\"response.output_text.delta\",\"response\":{big_arr}}}\n\n\
+         data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"usage\":{{\"input_tokens\":300,\"output_tokens\":90}}}}}}\n\n"
+    );
+    let responses = OpenAiResponsesUsageExtractor::new();
+    let r_meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/responses",
+    };
+    let (r_usage, _, _) = run_tee_parity(&responses, &r_meta, responses_sse.as_bytes(), 8192, true);
+    assert_eq!(r_usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(r_usage.input_tokens, 300);
+    assert_eq!(r_usage.output_tokens, 90);
+    assert_eq!(r_usage.model_id.as_deref(), Some("gpt-5"));
+}

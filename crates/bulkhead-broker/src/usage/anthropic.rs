@@ -16,7 +16,7 @@ use bulkhead_core::{
     UsageResponseMeta,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::common::{
     BoundedJsonBuffer, ResponseBodyMode, classify_response_body_mode, finalize_validated_usage,
@@ -93,18 +93,18 @@ struct AnthropicJsonResponse {
     usage: Option<AnthropicRawUsage>,
 }
 
-/// Top-level SSE event envelope storing `message` and `usage` as untyped JSON
-/// [`Value`] so unrelated event types (e.g., `{"type":"error","message":"..."}`
-/// or `{"type":"ping","message":"ok"}`) never trigger a struct-deserialization
-/// error that wipes previously extracted usage.
+/// Top-level SSE event envelope borrowing `message` and `usage` as raw JSON
+/// slices ([`RawValue`]) so unrelated event types (e.g., `{"type":"ping",
+/// "message":[...]}` or `{"type":"error","message":"..."}`) incur zero DOM
+/// allocation and never trigger struct-deserialization errors.
 #[derive(Debug, Deserialize)]
-struct AnthropicSseEvent {
+struct AnthropicSseEvent<'a> {
     #[serde(rename = "type", default)]
     event_type: Option<String>,
-    #[serde(default)]
-    message: Option<Value>,
-    #[serde(default)]
-    usage: Option<Value>,
+    #[serde(borrow, default)]
+    message: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    usage: Option<&'a RawValue>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,16 +193,17 @@ impl SseAccumulator {
         if trimmed.is_empty() {
             return;
         }
-        let Ok(ev) = serde_json::from_slice::<AnthropicSseEvent>(trimmed) else {
+        let Ok(ev) = serde_json::from_slice::<AnthropicSseEvent<'_>>(trimmed) else {
             self.saw_parse_error = true;
             return;
         };
 
         match ev.event_type.as_deref() {
             Some("message_start") => {
-                if let Some(msg_val) = ev.message {
-                    if !msg_val.is_null() {
-                        let Ok(msg) = serde_json::from_value::<AnthropicSseMessage>(msg_val) else {
+                if let Some(msg_raw) = ev.message {
+                    let raw_str = msg_raw.get().trim();
+                    if raw_str != "null" {
+                        let Ok(msg) = serde_json::from_str::<AnthropicSseMessage>(raw_str) else {
                             self.saw_parse_error = true;
                             return;
                         };
@@ -219,10 +220,10 @@ impl SseAccumulator {
                 }
             }
             Some("message_delta") => {
-                if let Some(usage_val) = ev.usage {
-                    if !usage_val.is_null() {
-                        let Ok(usage) = serde_json::from_value::<AnthropicRawUsage>(usage_val)
-                        else {
+                if let Some(usage_raw) = ev.usage {
+                    let raw_str = usage_raw.get().trim();
+                    if raw_str != "null" {
+                        let Ok(usage) = serde_json::from_str::<AnthropicRawUsage>(raw_str) else {
                             self.saw_parse_error = true;
                             return;
                         };
@@ -255,7 +256,9 @@ impl SseAccumulator {
         }
         let status =
             if self.seen_message_delta_usage && (stream_completed || self.seen_message_stop) {
-                if final_oversized_events > self.oversized_at_last_delta {
+                if final_oversized_events > self.oversized_at_last_delta
+                    || (!self.seen_message_start_usage && final_oversized_events > 0)
+                {
                     UsageExtractionStatus::TapLimitExceeded
                 } else {
                     UsageExtractionStatus::Ok

@@ -589,11 +589,11 @@ struct OpenAiResponsesBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct OpenAiResponsesSseEvent {
+struct OpenAiResponsesSseEvent<'a> {
     #[serde(rename = "type", default)]
     event_type: Option<String>,
-    #[serde(default)]
-    response: Option<Value>,
+    #[serde(borrow, default)]
+    response: Option<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Debug)]
@@ -622,7 +622,7 @@ impl ResponsesSseAccumulator {
         if trimmed.is_empty() || trimmed == b"[DONE]" {
             return;
         }
-        let Ok(ev) = serde_json::from_slice::<OpenAiResponsesSseEvent>(trimmed) else {
+        let Ok(ev) = serde_json::from_slice::<OpenAiResponsesSseEvent<'_>>(trimmed) else {
             self.saw_parse_error = true;
             return;
         };
@@ -636,9 +636,10 @@ impl ResponsesSseAccumulator {
                 Some("response.created" | "response.in_progress")
             );
         if is_response_event {
-            if let Some(resp_val) = ev.response {
-                if !resp_val.is_null() {
-                    let Ok(resp) = serde_json::from_value::<OpenAiResponsesBody>(resp_val) else {
+            if let Some(resp_raw) = ev.response {
+                let raw_str = resp_raw.get().trim();
+                if raw_str != "null" {
+                    let Ok(resp) = serde_json::from_str::<OpenAiResponsesBody>(raw_str) else {
                         self.saw_parse_error = true;
                         return;
                     };

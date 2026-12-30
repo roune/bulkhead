@@ -1,8 +1,8 @@
 //! Bounded side-channel streaming decompression (`identity`, `gzip`, `br`,
 //! `deflate`) with decompression-bomb protection (RFC-006 §5.3, RFC-002 §3.3).
 //!
-//! Uses pure-Rust `flate2` (`miniz_oxide` backend) and `brotli` with fixed
-//! scratch buffers and a memory-bounded Brotli `Allocator<u8>`, enforcing:
+//! Uses pure-Rust `flate2` (`miniz_oxide` backend) and `brotli-decompressor`
+//! with fixed scratch buffers and a memory-bounded Brotli `Allocator<u8>`, enforcing:
 //! - `MAX_DECOMPRESSED_TAP_BYTES` (`8 MiB` default cumulative cap)
 //! - `MAX_COMPRESSION_RATIO` (`100:1` once decompressed output exceeds `256 KiB`)
 //! - Strict Brotli ring-buffer allocation cap + `LARGE_WINDOW = 0` (blocking
