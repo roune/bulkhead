@@ -217,14 +217,6 @@ impl NonoRuntime {
             spec.interactive,
         )?;
 
-        let mut launcher_cfg = LauncherConfig::from_profile(
-            spec.program,
-            spec.args,
-            validation_ctx.host_home.clone(),
-            &profile,
-            spec.interactive,
-        );
-
         // 5. Create CLOEXEC pipes for LauncherConfig (and on Linux, seccomp
         //    notify handoff). Only the spawned child clears FD_CLOEXEC on its
         //    specific pipe ends inside an async-signal-safe `pre_exec` hook.
@@ -232,11 +224,24 @@ impl NonoRuntime {
         let config_read_raw = config_read_fd.as_raw_fd();
 
         #[cfg(target_os = "linux")]
-        let (handoff_r, handoff_w, ack_r, ack_w) = {
+        let (handoff_r, handoff_w, ack_r, ack_w, seccomp_handoff_fds) = {
             let (hr, hw) = create_cloexec_pipe()?;
             let (ar, aw) = create_cloexec_pipe()?;
-            launcher_cfg.seccomp_handoff_fds = Some((hw.as_raw_fd(), ar.as_raw_fd()));
-            (hr, hw, ar, aw)
+            let fds = Some((hw.as_raw_fd(), ar.as_raw_fd()));
+            (hr, hw, ar, aw, fds)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let seccomp_handoff_fds = None;
+
+        let launcher_cfg = LauncherConfig {
+            seccomp_handoff_fds,
+            ..LauncherConfig::from_profile(
+                spec.program,
+                spec.args,
+                validation_ctx.host_home.clone(),
+                &profile,
+                spec.interactive,
+            )
         };
 
         let config_bytes = launcher_cfg.to_json_bytes()?;
@@ -327,7 +332,7 @@ impl NonoRuntime {
         //    loopback destination-IP confinement and AF_UNIX mediation are
         //    active before the target executable runs.
         #[cfg(target_os = "linux")]
-        let mut seccomp_mediator =
+        let seccomp_mediator =
             match complete_linux_seccomp_handoff(pid, handoff_r, ack_w, spec.proxy_port).await {
                 Ok(mediator) => Some(mediator),
                 Err(err) => {
@@ -343,8 +348,8 @@ impl NonoRuntime {
                 Ok(proxy) => Some(proxy),
                 Err(err) => {
                     #[cfg(target_os = "linux")]
-                    if let Some(ref mut m) = seccomp_mediator {
-                        m.shutdown();
+                    if let Some(mut m) = seccomp_mediator {
+                        let _ = tokio::task::spawn_blocking(move || m.shutdown()).await;
                     }
                     kill_and_reap_child(pid, &mut child).await;
                     return Err(err);
@@ -379,19 +384,40 @@ async fn complete_linux_seccomp_handoff(
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::io::Read;
     use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
 
     // Wait up to 5 seconds for the child launcher to install the seccomp
-    // proxy filter and write its raw notify FD number over `handoff_r`.
+    // proxy filter and write its raw notify FD number over `handoff_r`,
+    // retrying cleanly on `EINTR` (e.g., concurrent `SIGCHLD`/`SIGWINCH`).
     let child_notify_raw = tokio::task::spawn_blocking(move || -> Result<RawFd, RuntimeError> {
-        let mut fds = [PollFd::new(handoff_r.as_fd(), PollFlags::POLLIN)];
-        let timeout = PollTimeout::from(5000u16);
-        let ready = poll(&mut fds, timeout).map_err(|e| {
-            RuntimeError::LaunchFailed(format!("poll on seccomp handoff pipe failed: {e}"))
-        })?;
-        if ready == 0 {
-            return Err(RuntimeError::LaunchFailed(
-                "timed out waiting for launcher seccomp-notify handoff".to_owned(),
-            ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RuntimeError::LaunchFailed(
+                    "timed out waiting for launcher seccomp-notify handoff".to_owned(),
+                ));
+            }
+            let wait_ms = u16::try_from(remaining.as_millis().min(u128::from(u16::MAX)))
+                .unwrap_or(u16::MAX)
+                .max(1);
+            let mut fds = [PollFd::new(handoff_r.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(wait_ms)) {
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        return Err(RuntimeError::LaunchFailed(
+                            "timed out waiting for launcher seccomp-notify handoff".to_owned(),
+                        ));
+                    }
+                }
+                Ok(_) => break,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => {
+                    return Err(RuntimeError::LaunchFailed(format!(
+                        "poll on seccomp handoff pipe failed: {e}"
+                    )));
+                }
+            }
         }
 
         let mut reader = std::fs::File::from(handoff_r);
@@ -413,7 +439,7 @@ async fn complete_linux_seccomp_handoff(
     // its notify FD and proceed to `exec()`.
     let mut ack_writer = std::fs::File::from(ack_w);
     if let Err(err) = ack_writer.write_all(&[SECCOMP_HANDOFF_ACK]) {
-        mediator.shutdown();
+        let _ = tokio::task::spawn_blocking(move || mediator.shutdown()).await;
         return Err(RuntimeError::LaunchFailed(format!(
             "failed sending seccomp handoff ack to launcher: {err}"
         )));
@@ -529,8 +555,8 @@ fn spawn_child_actor(
                         }
                         Ok(None) => {
                             let res = kill_process_tree(pid);
-                            if let Some(ref mut pty) = pty_proxy {
-                                pty.shutdown();
+                            if let Some(mut pty) = pty_proxy.take() {
+                                let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
                             }
                             let _ = reply.send(res);
                             // Continue loop so `child.wait()` reaps the child.
@@ -557,18 +583,14 @@ fn spawn_child_actor(
         };
 
         // Tear down PTY proxy (restoring host termios) and seccomp mediator
-        // as soon as child exits.
-        if let Some(ref mut pty) = pty_proxy {
-            pty.shutdown();
+        // on a blocking pool thread so Tokio workers are never stalled.
+        if let Some(mut pty) = pty_proxy.take() {
+            let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
         }
-        drop(pty_proxy);
 
         #[cfg(target_os = "linux")]
-        {
-            if let Some(ref mut mediator) = seccomp_mediator {
-                mediator.shutdown();
-            }
-            drop(seccomp_mediator);
+        if let Some(mut mediator) = seccomp_mediator.take() {
+            let _ = tokio::task::spawn_blocking(move || mediator.shutdown()).await;
         }
 
         // Close kill_rx and publish final exit status to all waiters.
@@ -602,6 +624,11 @@ fn kill_process_tree(pid: u32) -> Result<(), RuntimeError> {
     let raw_pid = i32::try_from(pid).map_err(|_| {
         RuntimeError::TerminationFailed(format!("pid {pid} exceeds POSIX pid_t range"))
     })?;
+    if raw_pid <= 0 {
+        return Err(RuntimeError::TerminationFailed(format!(
+            "refusing to signal non-positive pid {raw_pid}"
+        )));
+    }
     let nix_pid = Pid::from_raw(raw_pid);
 
     let pg_res = killpg(nix_pid, Signal::SIGKILL);
@@ -774,6 +801,12 @@ mod tests {
 
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
         ensure_private_dir_owned_by_self(&bad).unwrap();
+    }
+
+    #[test]
+    fn kill_process_tree_rejects_zero_pid() {
+        let err = kill_process_tree(0).unwrap_err();
+        assert!(matches!(err, RuntimeError::TerminationFailed(_)));
     }
 
     #[tokio::test]

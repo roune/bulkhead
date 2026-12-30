@@ -625,7 +625,9 @@ pub fn build_capability_set(profile: &ValidatedProfile) -> Result<CapabilitySet,
         }
     }
     for cap in caps.fs_capabilities() {
-        if paths_overlap(&cap.resolved, &profile.audit_state_dir) {
+        if paths_overlap(&cap.resolved, &profile.audit_state_dir)
+            || paths_overlap(&cap.original, &profile.audit_state_dir)
+        {
             return Err(RuntimeError::InvalidSpec(format!(
                 "invariant violation: granted sandbox path '{}' overlaps audit_state_dir '{}'",
                 cap.resolved.display(),
@@ -858,8 +860,16 @@ fn resolve_path_allow_missing(path: &Path, label: &str) -> Result<PathBuf, Runti
                         path.display()
                     )));
                 }
-                // `cur` is already canonicalized up to this point, so popping
-                // resolves `..` against the real symlink target.
+                if !cur.is_dir() {
+                    return Err(RuntimeError::InvalidSpec(format!(
+                        "{label} path '{}' traverses '..' through non-directory '{}'",
+                        path.display(),
+                        cur.display()
+                    )));
+                }
+                // `cur` is already canonicalized and verified to be a directory
+                // up to this point, so popping resolves `..` against the real
+                // symlink target.
                 cur.pop();
             }
             Component::Normal(part) => {
@@ -1040,6 +1050,12 @@ mod tests {
         // `..` after a non-existent segment must also fail closed.
         let bad_missing = tmp.path().join("nonexistent").join("..").join("audit");
         assert!(PathValidationContext::new(None, &bad_missing).is_err());
+
+        // `..` through an existing regular file must also fail closed.
+        let regular_file = tmp.path().join("plain.txt");
+        fs::write(&regular_file, "x").unwrap();
+        let bad_file_dotdot = regular_file.join("..").join("audit");
+        assert!(PathValidationContext::new(None, &bad_file_dotdot).is_err());
     }
 
     #[test]

@@ -381,9 +381,9 @@ fn apply_linux_sandbox_and_sweep(
     use crate::seccomp_proxy::SECCOMP_HANDOFF_ACK;
 
     let Some((handoff_w_raw, ack_r_raw)) = seccomp_handoff_fds else {
-        sweep_fds_from(3)?;
-        apply_os_sandbox(caps)?;
-        return Ok(());
+        return Err(RuntimeError::InvalidSpec(
+            "Linux sandbox launcher requires seccomp_handoff_fds for loopback destination-IP and AF_UNIX confinement".to_owned(),
+        ));
     };
 
     if handoff_w_raw < 3 || ack_r_raw < 3 || handoff_w_raw == ack_r_raw {
@@ -713,5 +713,15 @@ mod tests {
             validate_launcher_config(&cfg2),
             Err(RuntimeError::InvalidSpec(_))
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_exec_sandboxed_fails_closed_without_seccomp_handoff_fds() {
+        let dir = TempDir::new().unwrap();
+        let cfg = sample_config(&dir);
+        assert!(cfg.seccomp_handoff_fds.is_none());
+        let err = exec_sandboxed(&cfg).unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidSpec(_)));
     }
 }

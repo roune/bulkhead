@@ -298,8 +298,11 @@ impl PtyProxy {
     }
 
     /// Wakes all `poll(2)` forwarding threads immediately via their wakeup
-    /// pipes, aborts async tasks, and joins the I/O threads cleanly.
+    /// pipes, restores host termios immediately, aborts async tasks, and joins
+    /// the I/O threads cleanly.
     pub fn shutdown(&mut self) {
+        // Restore host terminal attributes immediately on kill/exit.
+        drop(self._termios.take());
         // Closing wakeup write ends immediately triggers POLLHUP on each
         // reader thread's wakeup pipe, unblocking `poll(2)`.
         self.wakeup_writers.clear();

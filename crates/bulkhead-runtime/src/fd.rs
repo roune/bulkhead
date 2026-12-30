@@ -103,30 +103,37 @@ pub fn relocate_pair_to_slots_3_4(
     drop(first);
     drop(second);
 
-    // SAFETY: `tmp_a` and `tmp_b` are distinct open FDs >= 5; `dup3` atomically
-    // installs them at slots 3 and 4 with `O_CLOEXEC` set. Called strictly in
-    // the single-threaded re-exec launcher prior to `sweep_fds_from(5)`.
-    let rc_a = unsafe { libc::dup3(tmp_a.as_raw_fd(), 3, libc::O_CLOEXEC) };
-    if rc_a < 0 {
-        return Err(RuntimeError::LaunchFailed(format!(
-            "dup3 to slot 3 failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
+    dup3_cloexec_retry(tmp_a.as_raw_fd(), 3)?;
+    // SAFETY: `dup3_cloexec_retry` installed a fresh open FD at slot 3.
     let slot_3 = unsafe { OwnedFd::from_raw_fd(3) };
 
-    let rc_b = unsafe { libc::dup3(tmp_b.as_raw_fd(), 4, libc::O_CLOEXEC) };
-    if rc_b < 0 {
-        return Err(RuntimeError::LaunchFailed(format!(
-            "dup3 to slot 4 failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
+    dup3_cloexec_retry(tmp_b.as_raw_fd(), 4)?;
+    // SAFETY: `dup3_cloexec_retry` installed a fresh open FD at slot 4.
     let slot_4 = unsafe { OwnedFd::from_raw_fd(4) };
 
     drop(tmp_a);
     drop(tmp_b);
     Ok((slot_3, slot_4))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn dup3_cloexec_retry(old_fd: RawFd, new_fd: RawFd) -> Result<(), RuntimeError> {
+    loop {
+        // SAFETY: `old_fd` is a valid open FD >= 5 and `new_fd` is target
+        // slot 3 or 4 in the single-threaded re-exec launcher.
+        let rc = unsafe { libc::dup3(old_fd, new_fd, libc::O_CLOEXEC) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(RuntimeError::LaunchFailed(format!(
+            "dup3({old_fd}, {new_fd}, O_CLOEXEC) failed: {err}"
+        )));
+    }
 }
 
 /// Closes all open file descriptors `>= min_fd` in the current single-threaded
