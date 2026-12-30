@@ -49,6 +49,7 @@ name = "bulkhead-broker"
 version = "0.1.0"
 dependencies = [
  "brotli",
+ "brotli-decompressor",
  "bulkhead-core",
  "flate2",
  "serde",

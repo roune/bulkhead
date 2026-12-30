@@ -102,6 +102,14 @@ struct GeminiRawUsage {
 }
 
 impl GeminiRawUsage {
+    const fn is_empty(&self) -> bool {
+        self.prompt_token_count.is_none()
+            && self.tool_use_prompt_token_count.is_none()
+            && self.cached_content_token_count.is_none()
+            && self.candidates_token_count.is_none()
+            && self.thoughts_token_count.is_none()
+    }
+
     fn normalize(self, model_id: Option<String>, status: UsageExtractionStatus) -> TokenUsage {
         let prompt = self.prompt_token_count.unwrap_or(0);
         let tool_use_prompt = self.tool_use_prompt_token_count.unwrap_or(0);
@@ -165,7 +173,7 @@ struct GeminiSseAccumulator {
 
 impl GeminiSseAccumulator {
     fn handle_event(&mut self, payload: &[u8]) {
-        let trimmed = trim_ascii(payload);
+        let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
         }
@@ -178,17 +186,29 @@ impl GeminiSseAccumulator {
         }
         // RFC-006 §5.2: `usageMetadata` is cumulative; overwrite, never sum.
         if let Some(usage) = chunk.usage_metadata {
-            self.last_usage = Some(usage);
+            if !usage.is_empty() {
+                self.last_usage = Some(usage);
+            }
         }
     }
 
-    fn finalize(self, fallback_model: Option<String>, stream_completed: bool) -> TokenUsage {
+    fn finalize(
+        self,
+        fallback_model: Option<String>,
+        stream_completed: bool,
+        skipped_oversized_lines: bool,
+    ) -> TokenUsage {
         let model_id = self.model_id.or(fallback_model);
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, model_id);
         }
         let Some(usage) = self.last_usage else {
-            return TokenUsage::empty(UsageExtractionStatus::MissingUpstreamUsage, model_id);
+            let status = if skipped_oversized_lines {
+                UsageExtractionStatus::TapLimitExceeded
+            } else {
+                UsageExtractionStatus::MissingUpstreamUsage
+            };
+            return TokenUsage::empty(status, model_id);
         };
         let status = if stream_completed {
             UsageExtractionStatus::Ok
@@ -279,7 +299,9 @@ impl LlmUsageTap for GeminiUsageTap {
                             model_id = Some(m);
                         }
                         if let Some(u) = item.usage_metadata {
-                            last_usage = Some(u);
+                            if !u.is_empty() {
+                                last_usage = Some(u);
+                            }
                         }
                     }
                     GeminiJsonPayload::Array(items) => {
@@ -288,7 +310,9 @@ impl LlmUsageTap for GeminiUsageTap {
                                 model_id = Some(m);
                             }
                             if let Some(u) = item.usage_metadata {
-                                last_usage = Some(u);
+                                if !u.is_empty() {
+                                    last_usage = Some(u);
+                                }
                             }
                         }
                     }
@@ -313,28 +337,11 @@ impl LlmUsageTap for GeminiUsageTap {
                 mut acc,
             } => {
                 parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                acc.finalize(fallback, stream_completed)
+                let skipped = parser.oversized_lines_skipped() > 0;
+                acc.finalize(fallback, stream_completed, skipped)
             }
         }
     }
-}
-
-fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]

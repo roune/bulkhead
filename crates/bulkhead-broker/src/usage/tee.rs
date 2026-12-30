@@ -1,9 +1,9 @@
 //! Passive, zero-client-buffer wire-chunk teeing abstraction (RFC-006 §5.3).
 //!
 //! [`PassiveUsageTee`] borrows raw upstream wire bytes into a bounded
-//! side-channel streaming decoder and [`LlmUsageTap`] while forwarding the
-//! original client-bound bytes untouched (preserving `Content-Encoding`,
-//! `Content-Length`, trailers, and byte-exact framing).
+//! side-channel streaming decoder and [`bulkhead_core::LlmUsageTap`] while
+//! forwarding the original client-bound bytes untouched (preserving
+//! `Content-Encoding`, `Content-Length`, trailers, and byte-exact framing).
 
 use std::io::{self, Read, Write};
 
@@ -31,6 +31,13 @@ impl PassiveUsageTee {
     }
 
     /// Initializes a passive usage tee with explicit [`UsageTapLimits`].
+    ///
+    /// Note: `limits` governs the side-channel streaming decompressor bounds
+    /// (`max_decompressed_tap_bytes`, `max_compression_ratio`,
+    /// `ratio_check_threshold_bytes`, `decode_scratch_bytes`). To also apply
+    /// custom SSE line or JSON buffer limits inside the provider tap, construct
+    /// `extractor` with the same `limits` (e.g. via
+    /// [`super::extractor_for_format_with_limits`]).
     pub fn with_limits(
         extractor: &dyn LlmUsageExtractor,
         meta: &UsageResponseMeta<'_>,
@@ -39,7 +46,10 @@ impl PassiveUsageTee {
         let mut tap = extractor.new_tap();
         let wants_body = tap.on_headers(meta);
         if !wants_body {
-            let usage = tap.finish(false);
+            let mut usage = tap.finish(false);
+            if usage.validate().is_err() {
+                usage = TokenUsage::empty(UsageExtractionStatus::ParseError, usage.model_id);
+            }
             return Self {
                 decoder: BoundedStreamDecoder::disabled(usage, None),
             };

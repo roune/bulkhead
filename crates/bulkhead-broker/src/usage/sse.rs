@@ -52,7 +52,6 @@ impl SseParser {
     }
 
     /// Returns the number of oversized SSE lines/events discarded and resynced.
-    #[cfg(test)]
     pub(crate) const fn oversized_lines_skipped(&self) -> u64 {
         self.oversized_lines_skipped
     }

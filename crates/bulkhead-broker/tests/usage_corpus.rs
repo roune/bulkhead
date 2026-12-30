@@ -176,10 +176,10 @@ fn anthropic_sse_cumulative_output_chunk_splits_utf8_and_compressed() {
         ("gzip-multi-member", Some("GZIP"), multi_gz, 7),
         ("br-3byte", Some("Br"), brotli_compress(sse.as_bytes()), 3),
         (
-            "deflate-5byte",
+            "deflate-1byte",
             Some("deflate"),
             deflate_compress(sse.as_bytes()),
-            5,
+            1,
         ),
     ];
 
@@ -215,13 +215,23 @@ fn anthropic_sse_truncated_after_message_start_returns_partial_even_compressed()
     );
 
     let extractor = AnthropicUsageExtractor::new();
-    // Test identity, truncated gzip (cut off before gzip trailer), and truncated brotli.
+    // Test identity, truncated gzip (cut off before gzip trailer), and
+    // truncated brotli (flushed stream with final bytes stripped).
     let gz_full = gzip_compress(partial_sse.as_bytes());
     let gz_truncated = &gz_full[..gz_full.len().saturating_sub(8)];
 
-    let cases: [(&str, Option<&str>, &[u8]); 2] = [
+    let mut br_flushed = Vec::new();
+    {
+        let mut enc = BrotliEncoder::new(&mut br_flushed, 4096, 5, 22);
+        enc.write_all(partial_sse.as_bytes()).unwrap();
+        enc.flush().unwrap();
+    }
+    let br_truncated = &br_flushed[..br_flushed.len().saturating_sub(2)];
+
+    let cases: [(&str, Option<&str>, &[u8]); 3] = [
         ("identity", None, partial_sse.as_bytes()),
         ("gzip-truncated", Some("gzip"), gz_truncated),
+        ("br-truncated", Some("br"), br_truncated),
     ];
 
     for (label, encoding, wire) in cases {
@@ -242,6 +252,33 @@ fn anthropic_sse_truncated_after_message_start_returns_partial_even_compressed()
             "case={label}"
         );
     }
+}
+
+#[test]
+fn anthropic_sse_non_object_message_field_does_not_wipe_usage() {
+    // Some Anthropic-compatible proxies emit string `"message"` fields on
+    // `ping` or `error` events; those must not break parsing or wipe usage.
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"ping\",\"message\":\"keepalive\"}\n\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":75}}\n\n",
+        "data: {\"type\":\"error\",\"message\":\"trailing proxy notice\"}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let extractor = AnthropicUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/messages",
+    };
+    let (usage, _, _) = run_tee_parity(&extractor, &meta, sse.as_bytes(), 13, true);
+    assert_eq!(usage.status, UsageExtractionStatus::Ok);
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(usage.cache_read_tokens, 20);
+    assert_eq!(usage.output_tokens, 75);
+    assert_eq!(usage.model_id.as_deref(), Some("claude-sonnet-4-5"));
 }
 
 #[test]
@@ -602,18 +639,21 @@ fn gemini_oversized_non_sse_json_array_degrades_to_tap_limit_exceeded() {
 // ===========================================================================
 
 #[test]
-fn gzip_and_brotli_ratio_bombs_abort_early_with_byte_exact_client_parity() {
-    // 4 MiB of zeros compresses > 1000:1 in both gzip and brotli.
+fn gzip_deflate_and_brotli_ratio_bombs_abort_early_with_byte_exact_client_parity() {
+    // 4 MiB of zeros compresses > 1000:1 in gzip, deflate, and brotli.
     let raw_bomb = vec![0u8; 4 * 1024 * 1024];
     let gz_bomb = gzip_compress(&raw_bomb);
+    let deflate_bomb = deflate_compress(&raw_bomb);
     let br_bomb = brotli_compress(&raw_bomb);
     assert!(gz_bomb.len() < 16 * 1024);
+    assert!(deflate_bomb.len() < 16 * 1024);
     assert!(br_bomb.len() < 1024);
 
     let extractor = AnthropicUsageExtractor::new();
 
     for (label, encoding, wire) in [
         ("gzip-bomb", "gzip", gz_bomb),
+        ("deflate-bomb", "deflate", deflate_bomb),
         ("brotli-bomb", "br", br_bomb),
     ] {
         let meta = UsageResponseMeta {
@@ -634,6 +674,132 @@ fn gzip_and_brotli_ratio_bombs_abort_early_with_byte_exact_client_parity() {
             "ratio guard must cut {label} early (saw {decomp_seen} decompressed bytes)"
         );
     }
+}
+
+#[test]
+fn brotli_ring_buffer_and_large_window_oom_bombs_are_blocked_with_client_parity() {
+    let extractor = AnthropicUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("application/json"),
+        content_encoding: Some("br"),
+        request_path: "/v1/messages",
+    };
+
+    // 5-byte standard RFC 7932 header declaring WBITS = 24 (16 MiB window:
+    // bit 0 = 1, bits 1..3 = 111), ISLAST = 0 (bit 4), MNIBBLES = 2 (bits 5..6
+    // -> 24-bit MLEN = 16 MiB), ISUNCOMPRESSED = 1 (bit 31).
+    // Without BoundedBrotliAlloc this immediately allocates 16 MiB + 566 B.
+    let rfc7932_16mib_bomb = [0xCFu8, 0xFF, 0xFF, 0xFF, 0x00];
+    let (usage, wire_seen, decomp_seen) =
+        run_tee_parity(&extractor, &meta, &rfc7932_16mib_bomb, 2, true);
+    assert_eq!(usage.status, UsageExtractionStatus::TapLimitExceeded);
+    assert_eq!(wire_seen, rfc7932_16mib_bomb.len() as u64);
+    assert_eq!(decomp_seen, 0);
+
+    // Large-window Brotli header (WBITS = 26 -> 64 MiB window):
+    // WBITS=17 prefix `0001_0001` (bit 0=0, bits 1..3=000 -> n=0, bits 4..6=001 -> WBITS=17?
+    // Actually RFC large-window escape is bits 0..6 = 0010001 (0x11) followed by 6-bit WBITS=26 (0x1A)).
+    let large_window_bomb = [0x11u8, 0x1A, 0xFE, 0xFF, 0xFF, 0xFF, 0x00];
+    let (lw_usage, lw_wire, lw_decomp) =
+        run_tee_parity(&extractor, &meta, &large_window_bomb, 3, true);
+    assert!(
+        matches!(
+            lw_usage.status,
+            UsageExtractionStatus::ParseError | UsageExtractionStatus::TapLimitExceeded
+        ),
+        "large-window brotli bomb must fail safely, got {:?}",
+        lw_usage.status
+    );
+    assert_eq!(lw_wire, large_window_bomb.len() as u64);
+    assert_eq!(lw_decomp, 0);
+}
+
+#[test]
+fn zero_output_concatenated_gzip_members_hit_wire_input_cap_with_client_parity() {
+    // Repeat empty valid gzip members (20 bytes each, 0 decompressed output)
+    // beyond `2 * max_decompressed_tap_bytes` under a 256 KiB configured cap.
+    let empty_member = gzip_compress(b"");
+    let limits = UsageTapLimits::with_decompressed_cap(256 * 1024).unwrap();
+    let target_len = limits.max_decompressed_tap_bytes * 2 + 4096;
+    let mut hostile = Vec::with_capacity(target_len + empty_member.len());
+    while hostile.len() < target_len {
+        hostile.extend_from_slice(&empty_member);
+    }
+
+    let extractor = AnthropicUsageExtractor::with_limits(limits);
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: Some("gzip"),
+        request_path: "/v1/messages",
+    };
+    let (usage, wire_seen, decomp_seen) =
+        run_tee_parity_with_limits(&extractor, &meta, limits, &hostile, 4096, true);
+    assert_eq!(usage.status, UsageExtractionStatus::TapLimitExceeded);
+    assert_eq!(wire_seen, hostile.len() as u64);
+    assert_eq!(decomp_seen, 0);
+}
+
+#[test]
+fn openai_responses_oversized_terminal_sse_event_reports_tap_limit_exceeded() {
+    // OpenAI Responses embeds the full generated output inside `response.completed`.
+    // When that terminal event exceeds 512 KiB and gets skipped, status must be
+    // `TapLimitExceeded` (not `MissingUpstreamUsage`), while preserving `model_id`.
+    let big_output = "Z".repeat(600 * 1024);
+    let sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_big\",\"model\":\"gpt-5\"}}}}\n\n\
+         event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_big\",\"output\":\"{big_output}\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":200000}}}}}}\n\n"
+    );
+
+    let extractor = OpenAiResponsesUsageExtractor::new();
+    let meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/responses",
+    };
+    let (usage, _, _) = run_tee_parity(&extractor, &meta, sse.as_bytes(), 8192, true);
+    assert_eq!(usage.status, UsageExtractionStatus::TapLimitExceeded);
+    assert_eq!(usage.model_id.as_deref(), Some("gpt-5"));
+}
+
+#[test]
+fn empty_usage_objects_do_not_overwrite_or_fake_ok_status() {
+    // OpenAI Chat SSE: valid usage followed by `"usage": {}` keeps valid usage.
+    let chat_sse = concat!(
+        "data: {\"model\":\"gpt-4.1\",\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+        "data: {\"model\":\"gpt-4.1\",\"usage\":{}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let chat = OpenAiChatUsageExtractor::new();
+    let sse_meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("text/event-stream"),
+        content_encoding: None,
+        request_path: "/v1/chat/completions",
+    };
+    let (u, _, _) = run_tee_parity(&chat, &sse_meta, chat_sse.as_bytes(), 16, true);
+    assert_eq!(u.status, UsageExtractionStatus::Ok);
+    assert_eq!(u.input_tokens, 100);
+    assert_eq!(u.output_tokens, 25);
+
+    // JSON with only `"usage": {}` reports MissingUpstreamUsage.
+    let json_meta = UsageResponseMeta {
+        status_code: 200,
+        content_type: Some("application/json"),
+        content_encoding: None,
+        request_path: "/v1/chat/completions",
+    };
+    let (empty_u, _, _) = run_tee_parity(
+        &chat,
+        &json_meta,
+        br#"{"model":"gpt-4.1","usage":{}}"#,
+        16,
+        true,
+    );
+    assert_eq!(empty_u.status, UsageExtractionStatus::MissingUpstreamUsage);
+    assert_eq!(empty_u.model_id.as_deref(), Some("gpt-4.1"));
 }
 
 #[test]

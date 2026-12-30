@@ -16,6 +16,7 @@ use bulkhead_core::{
     UsageResponseMeta,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::common::{
     BoundedJsonBuffer, ResponseBodyMode, classify_response_body_mode, finalize_validated_usage,
@@ -75,6 +76,15 @@ struct AnthropicRawUsage {
     output_tokens: Option<u64>,
 }
 
+impl AnthropicRawUsage {
+    const fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.output_tokens.is_none()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AnthropicJsonResponse {
     #[serde(default)]
@@ -83,14 +93,18 @@ struct AnthropicJsonResponse {
     usage: Option<AnthropicRawUsage>,
 }
 
+/// Top-level SSE event envelope storing `message` and `usage` as untyped JSON
+/// [`Value`] so unrelated event types (e.g., `{"type":"error","message":"..."}`
+/// or `{"type":"ping","message":"ok"}`) never trigger a struct-deserialization
+/// error that wipes previously extracted usage.
 #[derive(Debug, Deserialize)]
 struct AnthropicSseEvent {
     #[serde(rename = "type", default)]
     event_type: Option<String>,
     #[serde(default)]
-    message: Option<AnthropicSseMessage>,
+    message: Option<Value>,
     #[serde(default)]
-    usage: Option<AnthropicRawUsage>,
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,7 +188,7 @@ struct SseAccumulator {
 
 impl SseAccumulator {
     fn handle_event(&mut self, payload: &[u8]) {
-        let trimmed = trim_ascii_whitespace(payload);
+        let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
         }
@@ -185,20 +199,37 @@ impl SseAccumulator {
 
         match ev.event_type.as_deref() {
             Some("message_start") => {
-                if let Some(msg) = ev.message {
-                    if let Some(model) = non_empty_string(msg.model) {
-                        self.model_id = Some(model);
-                    }
-                    if let Some(usage) = msg.usage {
-                        self.raw.merge_replace_if_present(usage);
-                        self.seen_message_start_usage = true;
+                if let Some(msg_val) = ev.message {
+                    if !msg_val.is_null() {
+                        let Ok(msg) = serde_json::from_value::<AnthropicSseMessage>(msg_val) else {
+                            self.saw_parse_error = true;
+                            return;
+                        };
+                        if let Some(model) = non_empty_string(msg.model) {
+                            self.model_id = Some(model);
+                        }
+                        if let Some(usage) = msg.usage {
+                            if !usage.is_empty() {
+                                self.raw.merge_replace_if_present(usage);
+                                self.seen_message_start_usage = true;
+                            }
+                        }
                     }
                 }
             }
             Some("message_delta") => {
-                if let Some(usage) = ev.usage {
-                    self.raw.merge_replace_if_present(usage);
-                    self.seen_message_delta_usage = true;
+                if let Some(usage_val) = ev.usage {
+                    if !usage_val.is_null() {
+                        let Ok(usage) = serde_json::from_value::<AnthropicRawUsage>(usage_val)
+                        else {
+                            self.saw_parse_error = true;
+                            return;
+                        };
+                        if !usage.is_empty() {
+                            self.raw.merge_replace_if_present(usage);
+                            self.seen_message_delta_usage = true;
+                        }
+                    }
                 }
             }
             Some("message_stop") => {
@@ -208,16 +239,25 @@ impl SseAccumulator {
         }
     }
 
-    fn finalize(self, stream_completed: bool) -> TokenUsage {
+    fn finalize(self, stream_completed: bool, skipped_oversized_lines: bool) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         if !self.seen_message_start_usage && !self.seen_message_delta_usage {
-            return TokenUsage::empty(UsageExtractionStatus::MissingUpstreamUsage, self.model_id);
+            let status = if skipped_oversized_lines {
+                UsageExtractionStatus::TapLimitExceeded
+            } else {
+                UsageExtractionStatus::MissingUpstreamUsage
+            };
+            return TokenUsage::empty(status, self.model_id);
         }
         let status =
             if self.seen_message_delta_usage && (stream_completed || self.seen_message_stop) {
                 UsageExtractionStatus::Ok
+            } else if stream_completed && skipped_oversized_lines {
+                // Stream completed, but an oversized SSE event was dropped and
+                // terminal `message_delta` usage was never observed.
+                UsageExtractionStatus::TapLimitExceeded
             } else {
                 UsageExtractionStatus::Partial
             };
@@ -290,7 +330,7 @@ impl LlmUsageTap for AnthropicUsageTap {
                     return TokenUsage::empty(UsageExtractionStatus::ParseError, None);
                 };
                 let model_id = non_empty_string(resp.model);
-                let Some(usage) = resp.usage else {
+                let Some(usage) = resp.usage.filter(|u| !u.is_empty()) else {
                     return TokenUsage::empty(
                         UsageExtractionStatus::MissingUpstreamUsage,
                         model_id,
@@ -310,26 +350,9 @@ impl LlmUsageTap for AnthropicUsageTap {
                 mut acc,
             } => {
                 parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                acc.finalize(stream_completed)
+                let skipped = parser.oversized_lines_skipped() > 0;
+                acc.finalize(stream_completed, skipped)
             }
         }
     }
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }

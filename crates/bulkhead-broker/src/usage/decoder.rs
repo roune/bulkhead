@@ -2,9 +2,14 @@
 //! `deflate`) with decompression-bomb protection (RFC-006 §5.3, RFC-002 §3.3).
 //!
 //! Uses pure-Rust `flate2` (`miniz_oxide` backend) and `brotli` with fixed
-//! scratch buffers, enforcing:
+//! scratch buffers and a memory-bounded Brotli `Allocator<u8>`, enforcing:
 //! - `MAX_DECOMPRESSED_TAP_BYTES` (`8 MiB` default cumulative cap)
 //! - `MAX_COMPRESSION_RATIO` (`100:1` once decompressed output exceeds `256 KiB`)
+//! - Strict Brotli ring-buffer allocation cap + `LARGE_WINDOW = 0` (blocking
+//!   crafted `WBITS = 24..30` / `MLEN = 16 MiB` pre-output OOM bombs)
+//! - Compressed input cap (`2 * max_decompressed_tap_bytes`) blocking
+//!   zero-output compressed CPU-DoS streams
+//! - `32 KiB` gzip member header cap
 //! - Immediate `UnsupportedEncoding` latch on stacked/chained encodings (e.g.,
 //!   `gzip, br`) or unknown tokens (including `zstd`, intentionally omitted in
 //!   v0.1 to avoid C `zstd-sys` per RFC-002 §2.1).
@@ -16,12 +21,16 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use brotli::DecompressorWriter as BrotliDecompressor;
+use brotli::writer::{DecompressorWriterCustomAlloc, StandardAlloc};
+use brotli::{Allocator, SliceWrapper};
+use brotli_decompressor::BrotliDecoderParameter;
 use bulkhead_core::{LlmUsageTap, TokenUsage, UsageExtractionStatus};
 use flate2::write::{MultiGzDecoder, ZlibDecoder};
 
-use super::limits::UsageTapLimits;
+use super::limits::{MAX_DECOMPRESSED_TAP_BYTES, UsageTapLimits};
 
 /// Maximum input slice fed per decoder step so decompression bombs buried at
 /// the front of a large incoming wire chunk trip the ratio guard early.
@@ -30,6 +39,10 @@ const INPUT_FEED_SLICE_BYTES: usize = 4 * 1024;
 /// Maximum bytes accepted while parsing a single gzip member header (preventing
 /// oversized `FEXTRA`/`FNAME`/`FCOMMENT` headers before decompression starts).
 const MAX_GZIP_HEADER_BYTES: usize = 32 * 1024;
+
+/// Slack added to the Brotli single-allocation cap to accommodate Brotli's
+/// ring-buffer allocation tail slack (`~566 B`) and small metadata buffers.
+const BROTLI_ALLOC_SLACK_BYTES: usize = 64 * 1024;
 
 /// Supported single-layer HTTP `Content-Encoding` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,8 +106,97 @@ fn is_limit_error(err: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<LimitExceededError>())
 }
 
+/// Memory-bounded `Allocator<u8>` for `brotli-decompressor`.
+///
+/// Prevents crafted small Brotli headers (`WBITS = 24..30`, `MLEN = 16 MiB`)
+/// from allocating 16 MiB–1 GiB ring buffers before emitting a single byte to
+/// [`BoundedTapSink`]. When an allocation would exceed `max_single_alloc` or
+/// `max_live_bytes`, returns an empty cell (triggering Brotli's clean fallible
+/// `BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_*` error path) and latches
+/// `tripped` so the decoder classifies the failure as `TapLimitExceeded`.
+struct BoundedBrotliAlloc {
+    inner: StandardAlloc,
+    live_bytes: usize,
+    max_single_alloc: usize,
+    max_live_bytes: usize,
+    tripped: Arc<AtomicBool>,
+}
+
+impl BoundedBrotliAlloc {
+    fn new(limits: UsageTapLimits, tripped: Arc<AtomicBool>) -> Self {
+        let scratch = limits.decode_scratch_bytes.max(1);
+        let max_single_alloc = limits
+            .max_decompressed_tap_bytes
+            .min(MAX_DECOMPRESSED_TAP_BYTES)
+            .saturating_add(BROTLI_ALLOC_SLACK_BYTES);
+        // Allow transient 2x peak while Brotli copies from an old ring buffer
+        // to a doubled ring buffer before freeing the old allocation.
+        let max_live_bytes = max_single_alloc.saturating_mul(2).saturating_add(scratch);
+        Self {
+            inner: StandardAlloc::default(),
+            live_bytes: 0,
+            max_single_alloc,
+            max_live_bytes,
+            tripped,
+        }
+    }
+}
+
+impl Allocator<u8> for BoundedBrotliAlloc {
+    type AllocatedMemory = <StandardAlloc as Allocator<u8>>::AllocatedMemory;
+
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        if len == 0 {
+            return Self::AllocatedMemory::default();
+        }
+        let next_live = self.live_bytes.saturating_add(len);
+        if len > self.max_single_alloc || next_live > self.max_live_bytes {
+            self.tripped.store(true, Ordering::Release);
+            return Self::AllocatedMemory::default();
+        }
+        let mem = self.inner.alloc_cell(len);
+        self.live_bytes = self.live_bytes.saturating_add(mem.slice().len());
+        mem
+    }
+
+    fn free_cell(&mut self, data: Self::AllocatedMemory) {
+        let freed = data.slice().len();
+        self.live_bytes = self.live_bytes.saturating_sub(freed);
+        self.inner.free_cell(data);
+    }
+}
+
+type BoundedBrotliDecompressor = DecompressorWriterCustomAlloc<
+    BoundedTapSink,
+    <StandardAlloc as Allocator<u8>>::AllocatedMemory,
+    BoundedBrotliAlloc,
+    StandardAlloc,
+    StandardAlloc,
+>;
+
+fn new_bounded_brotli(
+    sink: BoundedTapSink,
+    limits: UsageTapLimits,
+) -> (BoundedBrotliDecompressor, Arc<AtomicBool>) {
+    let scratch = limits.decode_scratch_bytes.max(1);
+    let tripped = Arc::new(AtomicBool::new(false));
+    let mut alloc_u8 = BoundedBrotliAlloc::new(limits, Arc::clone(&tripped));
+    let output_buf = alloc_u8.alloc_cell(scratch);
+    let mut decoder = DecompressorWriterCustomAlloc::new(
+        sink,
+        output_buf,
+        alloc_u8,
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    // Disable non-RFC-7932 large-window Brotli (> 16 MiB windows up to 1 GiB).
+    let _ = decoder.set_parameter(BrotliDecoderParameter::BROTLI_DECODER_PARAM_LARGE_WINDOW, 0);
+    (decoder, tripped)
+}
+
 /// Bounded [`Write`] sink feeding already-decompressed slices directly into an
-/// [`LlmUsageTap`] while enforcing cumulative byte and expansion-ratio caps.
+/// [`LlmUsageTap`] while enforcing cumulative byte, compressed-input, and
+/// expansion-ratio caps.
 struct BoundedTapSink {
     tap: Option<Box<dyn LlmUsageTap>>,
     limits: UsageTapLimits,
@@ -116,8 +218,19 @@ impl BoundedTapSink {
         }
     }
 
-    fn note_wire_bytes(&mut self, len: usize) {
+    /// Records incoming wire bytes and enforces the compressed wire-input cap
+    /// (`2 * max_decompressed_tap_bytes`) so zero-output compressed streams
+    /// cannot spin CPU indefinitely without producing decompressed bytes.
+    fn note_wire_bytes(&mut self, len: usize) -> io::Result<()> {
         self.wire_bytes_fed = self.wire_bytes_fed.saturating_add(len as u64);
+        if self.enforce_ratio {
+            let max_compressed = (self.limits.max_decompressed_tap_bytes as u64).saturating_mul(2);
+            if self.wire_bytes_fed > max_compressed {
+                self.limit_tripped = true;
+                return Err(io::Error::other(LimitExceededError));
+            }
+        }
+        Ok(())
     }
 
     fn take_tap(&mut self) -> Option<Box<dyn LlmUsageTap>> {
@@ -179,7 +292,10 @@ enum DecoderInner {
     Identity(BoundedTapSink),
     Gzip(Box<MultiGzDecoder<BoundedTapSink>>),
     Deflate(Box<ZlibDecoder<BoundedTapSink>>),
-    Brotli(Box<BrotliDecompressor<BoundedTapSink>>),
+    Brotli {
+        decoder: Box<BoundedBrotliDecompressor>,
+        alloc_limit_tripped: Arc<AtomicBool>,
+    },
     /// Single-branch no-op terminal state holding pre-finalized usage after a
     /// safety-cap trip, corrupt stream, or unsupported encoding.
     Disabled(TokenUsage),
@@ -203,10 +319,17 @@ impl fmt::Debug for DecoderInner {
                 .field("wire_bytes", &d.get_ref().wire_bytes_fed)
                 .field("decompressed_bytes", &d.get_ref().decompressed_bytes)
                 .finish(),
-            Self::Brotli(d) => f
+            Self::Brotli {
+                decoder,
+                alloc_limit_tripped,
+            } => f
                 .debug_struct("Brotli")
-                .field("wire_bytes", &d.get_ref().wire_bytes_fed)
-                .field("decompressed_bytes", &d.get_ref().decompressed_bytes)
+                .field("wire_bytes", &decoder.get_ref().wire_bytes_fed)
+                .field("decompressed_bytes", &decoder.get_ref().decompressed_bytes)
+                .field(
+                    "alloc_limit_tripped",
+                    &alloc_limit_tripped.load(Ordering::Acquire),
+                )
                 .finish(),
             Self::Disabled(usage) => f.debug_tuple("Disabled").field(usage).finish(),
         }
@@ -231,7 +354,6 @@ impl BoundedStreamDecoder {
         tap: Box<dyn LlmUsageTap>,
         limits: UsageTapLimits,
     ) -> Self {
-        let scratch = limits.decode_scratch_bytes.max(1);
         let inner = match encoding {
             ContentEncoding::Identity => {
                 DecoderInner::Identity(BoundedTapSink::new(tap, limits, false))
@@ -242,10 +364,14 @@ impl BoundedStreamDecoder {
             ContentEncoding::Deflate => DecoderInner::Deflate(Box::new(ZlibDecoder::new(
                 BoundedTapSink::new(tap, limits, true),
             ))),
-            ContentEncoding::Brotli => DecoderInner::Brotli(Box::new(BrotliDecompressor::new(
-                BoundedTapSink::new(tap, limits, true),
-                scratch,
-            ))),
+            ContentEncoding::Brotli => {
+                let (decoder, alloc_limit_tripped) =
+                    new_bounded_brotli(BoundedTapSink::new(tap, limits, true), limits);
+                DecoderInner::Brotli {
+                    decoder: Box::new(decoder),
+                    alloc_limit_tripped,
+                }
+            }
         };
         Self {
             inner,
@@ -306,8 +432,9 @@ impl BoundedStreamDecoder {
 
         let res = match &mut self.inner {
             DecoderInner::Identity(sink) => {
-                sink.note_wire_bytes(raw_wire_bytes.len());
-                let r = sink.push_decompressed(raw_wire_bytes);
+                let r = sink
+                    .note_wire_bytes(raw_wire_bytes.len())
+                    .and_then(|()| sink.push_decompressed(raw_wire_bytes));
                 self.decompressed_bytes_seen = sink.decompressed_bytes;
                 r
             }
@@ -322,8 +449,11 @@ impl BoundedStreamDecoder {
                             break;
                         }
                     }
-                    decoder.get_mut().note_wire_bytes(slice.len());
-                    if let Err(e) = write_all_checked(decoder, slice).and_then(|()| decoder.flush())
+                    if let Err(e) = decoder
+                        .get_mut()
+                        .note_wire_bytes(slice.len())
+                        .and_then(|()| write_all_checked(decoder.as_mut(), slice))
+                        .and_then(|()| decoder.flush())
                     {
                         err = Err(e);
                         break;
@@ -338,8 +468,11 @@ impl BoundedStreamDecoder {
             DecoderInner::Deflate(decoder) => {
                 let mut err = Ok(());
                 for slice in raw_wire_bytes.chunks(INPUT_FEED_SLICE_BYTES) {
-                    decoder.get_mut().note_wire_bytes(slice.len());
-                    if let Err(e) = write_all_checked(decoder, slice).and_then(|()| decoder.flush())
+                    if let Err(e) = decoder
+                        .get_mut()
+                        .note_wire_bytes(slice.len())
+                        .and_then(|()| write_all_checked(decoder.as_mut(), slice))
+                        .and_then(|()| decoder.flush())
                     {
                         err = Err(e);
                         break;
@@ -348,11 +481,14 @@ impl BoundedStreamDecoder {
                 self.decompressed_bytes_seen = decoder.get_ref().decompressed_bytes;
                 err
             }
-            DecoderInner::Brotli(decoder) => {
+            DecoderInner::Brotli { decoder, .. } => {
                 let mut err = Ok(());
                 for slice in raw_wire_bytes.chunks(INPUT_FEED_SLICE_BYTES) {
-                    decoder.get_mut().note_wire_bytes(slice.len());
-                    if let Err(e) = write_all_checked(decoder, slice).and_then(|()| decoder.flush())
+                    if let Err(e) = decoder
+                        .get_mut()
+                        .note_wire_bytes(slice.len())
+                        .and_then(|()| write_all_checked(decoder.as_mut(), slice))
+                        .and_then(|()| decoder.flush())
                     {
                         err = Err(e);
                         break;
@@ -372,7 +508,6 @@ impl BoundedStreamDecoder {
 
     /// Finalizes decoding and returns the normalized [`TokenUsage`].
     pub(crate) fn finish(mut self, stream_completed: bool) -> TokenUsage {
-        // Flush or finalize the decompressor while we still have the active state.
         let finish_res: io::Result<()> = match &mut self.inner {
             DecoderInner::Disabled(_) => Ok(()),
             DecoderInner::Identity(_) => Ok(()),
@@ -394,7 +529,7 @@ impl BoundedStreamDecoder {
                 self.decompressed_bytes_seen = decoder.get_ref().decompressed_bytes;
                 res
             }
-            DecoderInner::Brotli(decoder) => {
+            DecoderInner::Brotli { decoder, .. } => {
                 let res = if stream_completed && self.wire_bytes_seen > 0 {
                     decoder.flush().and_then(|()| decoder.close())
                 } else {
@@ -421,21 +556,24 @@ impl BoundedStreamDecoder {
             DecoderInner::Deflate(mut decoder) => {
                 finalize_taken_tap(decoder.get_mut().take_tap(), stream_completed)
             }
-            DecoderInner::Brotli(mut decoder) => {
+            DecoderInner::Brotli { mut decoder, .. } => {
                 finalize_taken_tap(decoder.get_mut().take_tap(), stream_completed)
             }
         }
     }
 
     fn classify_io_error(&self, err: &io::Error) -> UsageExtractionStatus {
-        let sink_tripped = match &self.inner {
+        let limit_tripped = match &self.inner {
             DecoderInner::Identity(s) => s.limit_tripped,
             DecoderInner::Gzip(d) => d.get_ref().limit_tripped,
             DecoderInner::Deflate(d) => d.get_ref().limit_tripped,
-            DecoderInner::Brotli(d) => d.get_ref().limit_tripped,
+            DecoderInner::Brotli {
+                decoder,
+                alloc_limit_tripped,
+            } => decoder.get_ref().limit_tripped || alloc_limit_tripped.load(Ordering::Acquire),
             DecoderInner::Disabled(_) => false,
         };
-        if sink_tripped || is_limit_error(err) {
+        if limit_tripped || is_limit_error(err) {
             UsageExtractionStatus::TapLimitExceeded
         } else {
             UsageExtractionStatus::ParseError
@@ -447,7 +585,7 @@ impl BoundedStreamDecoder {
             DecoderInner::Identity(sink) => sink.take_tap(),
             DecoderInner::Gzip(decoder) => decoder.get_mut().take_tap(),
             DecoderInner::Deflate(decoder) => decoder.get_mut().take_tap(),
-            DecoderInner::Brotli(decoder) => decoder.get_mut().take_tap(),
+            DecoderInner::Brotli { decoder, .. } => decoder.get_mut().take_tap(),
             DecoderInner::Disabled(_) => return,
         };
 

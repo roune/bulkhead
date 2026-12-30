@@ -53,26 +53,40 @@ pub struct OpenAiRequestMeta<'a> {
     /// Raw `Content-Encoding` header value, if present.
     pub content_encoding: Option<&'a str>,
     /// `true` if any integrity/signature header (`Content-MD5`, `Digest`,
-    /// `Repr-Digest`, `X-Amz-Content-Sha256`, `X-Amz-Date`, `Signature`,
-    /// `Signature-Input`, or AWS SigV4 `Authorization`) is present.
+    /// `Content-Digest`, `Repr-Digest`, `X-Amz-Content-Sha256`, `X-Amz-Date`,
+    /// `Signature`, `Signature-Input`, or AWS SigV4 `Authorization`) is present.
     pub has_signature_or_digest_header: bool,
 }
 
 impl<'a> OpenAiRequestMeta<'a> {
     /// Builds [`OpenAiRequestMeta`] by scanning an iterator of `(header_name, header_value)` pairs.
+    ///
+    /// Duplicate `Content-Encoding` or `Content-Type` headers are flagged as
+    /// stacked/ambiguous so [`maybe_inject_openai_stream_usage`] fails open to
+    /// unmodified passthrough.
     pub fn from_headers<I>(headers: I) -> Self
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
-        let mut content_type = None;
-        let mut content_encoding = None;
+        let mut content_type: Option<&'a str> = None;
+        let mut content_encoding: Option<&'a str> = None;
         let mut has_sig = false;
 
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("content-type") {
-                content_type = Some(value);
+                if content_type.is_some() {
+                    // Duplicate Content-Type is ambiguous; force passthrough.
+                    content_type = Some("");
+                } else {
+                    content_type = Some(value);
+                }
             } else if name.eq_ignore_ascii_case("content-encoding") {
-                content_encoding = Some(value);
+                if content_encoding.is_some() {
+                    // Duplicate Content-Encoding headers are stacked per RFC 9110 §5.3.
+                    content_encoding = Some(",");
+                } else {
+                    content_encoding = Some(value);
+                }
             } else if is_signature_or_digest_header(name, value) {
                 has_sig = true;
             }
@@ -89,6 +103,7 @@ impl<'a> OpenAiRequestMeta<'a> {
 fn is_signature_or_digest_header(name: &str, value: &str) -> bool {
     if name.eq_ignore_ascii_case("content-md5")
         || name.eq_ignore_ascii_case("digest")
+        || name.eq_ignore_ascii_case("content-digest")
         || name.eq_ignore_ascii_case("repr-digest")
         || name.eq_ignore_ascii_case("x-amz-content-sha256")
         || name.eq_ignore_ascii_case("x-amz-date")
@@ -99,7 +114,11 @@ fn is_signature_or_digest_header(name: &str, value: &str) -> bool {
     }
     if name.eq_ignore_ascii_case("authorization") {
         let trimmed = value.trim_start();
-        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("aws4-") {
+        if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"aws4-"))
+        {
             return true;
         }
     }
@@ -153,12 +172,7 @@ pub fn maybe_inject_openai_stream_usage(
     }
 
     match obj.get_mut("stream_options") {
-        None => {
-            let mut opts = Map::new();
-            opts.insert("include_usage".to_owned(), Value::Bool(true));
-            obj.insert("stream_options".to_owned(), Value::Object(opts));
-        }
-        Some(Value::Null) => {
+        None | Some(Value::Null) => {
             let mut opts = Map::new();
             opts.insert("include_usage".to_owned(), Value::Bool(true));
             obj.insert("stream_options".to_owned(), Value::Object(opts));
@@ -244,6 +258,21 @@ struct OpenAiChatRawUsage {
 }
 
 impl OpenAiChatRawUsage {
+    fn is_empty(&self) -> bool {
+        self.prompt_tokens.is_none()
+            && self.completion_tokens.is_none()
+            && self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .is_none()
+            && self
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .is_none()
+    }
+
     fn normalize(self, model_id: Option<String>, status: UsageExtractionStatus) -> TokenUsage {
         let input_tokens = self.prompt_tokens.unwrap_or(0);
         let output_tokens = self.completion_tokens.unwrap_or(0);
@@ -298,7 +327,7 @@ struct ChatSseAccumulator {
 
 impl ChatSseAccumulator {
     fn handle_event(&mut self, payload: &[u8]) {
-        let trimmed = trim_ascii(payload);
+        let trimmed = payload.trim_ascii();
         if trimmed.is_empty() {
             return;
         }
@@ -313,18 +342,25 @@ impl ChatSseAccumulator {
         if let Some(model) = non_empty_string(chunk.model) {
             self.model_id = Some(model);
         }
-        // RFC-006 §5.2: ignore `"usage": null`; never overwrite a prior non-null usage.
+        // RFC-006 §5.2: ignore `"usage": null` (and empty `{}`); never overwrite a prior non-null usage.
         if let Some(usage) = chunk.usage {
-            self.last_usage = Some(usage);
+            if !usage.is_empty() {
+                self.last_usage = Some(usage);
+            }
         }
     }
 
-    fn finalize(self, stream_completed: bool) -> TokenUsage {
+    fn finalize(self, stream_completed: bool, skipped_oversized_lines: bool) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         let Some(usage) = self.last_usage else {
-            return TokenUsage::empty(UsageExtractionStatus::MissingUpstreamUsage, self.model_id);
+            let status = if skipped_oversized_lines {
+                UsageExtractionStatus::TapLimitExceeded
+            } else {
+                UsageExtractionStatus::MissingUpstreamUsage
+            };
+            return TokenUsage::empty(status, self.model_id);
         };
         let status = if stream_completed || self.seen_done {
             UsageExtractionStatus::Ok
@@ -399,7 +435,7 @@ impl LlmUsageTap for OpenAiChatUsageTap {
                     return TokenUsage::empty(UsageExtractionStatus::ParseError, None);
                 };
                 let model_id = non_empty_string(resp.model);
-                let Some(usage) = resp.usage else {
+                let Some(usage) = resp.usage.filter(|u| !u.is_empty()) else {
                     return TokenUsage::empty(
                         UsageExtractionStatus::MissingUpstreamUsage,
                         model_id,
@@ -417,7 +453,8 @@ impl LlmUsageTap for OpenAiChatUsageTap {
                 mut acc,
             } => {
                 parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                acc.finalize(stream_completed)
+                let skipped = parser.oversized_lines_skipped() > 0;
+                acc.finalize(stream_completed, skipped)
             }
         }
     }
@@ -494,6 +531,20 @@ struct OpenAiResponsesRawUsage {
 }
 
 impl OpenAiResponsesRawUsage {
+    fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self
+                .input_tokens_details
+                .as_ref()
+                .is_none_or(|d| d.cached_tokens.is_none() && d.cache_write_tokens.is_none())
+            && self
+                .output_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .is_none()
+    }
+
     fn normalize(self, model_id: Option<String>, status: UsageExtractionStatus) -> TokenUsage {
         let input_tokens = self.input_tokens.unwrap_or(0);
         let output_tokens = self.output_tokens.unwrap_or(0);
@@ -534,7 +585,7 @@ struct OpenAiResponsesSseEvent {
     #[serde(rename = "type", default)]
     event_type: Option<String>,
     #[serde(default)]
-    response: Option<OpenAiResponsesBody>,
+    response: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -558,7 +609,7 @@ struct ResponsesSseAccumulator {
 
 impl ResponsesSseAccumulator {
     fn handle_event(&mut self, payload: &[u8]) {
-        let trimmed = trim_ascii(payload);
+        let trimmed = payload.trim_ascii();
         if trimmed.is_empty() || trimmed == b"[DONE]" {
             return;
         }
@@ -570,24 +621,44 @@ impl ResponsesSseAccumulator {
             ev.event_type.as_deref(),
             Some("response.completed" | "response.incomplete" | "response.failed")
         );
-        if let Some(resp) = ev.response {
-            if let Some(model) = non_empty_string(resp.model) {
-                self.model_id = Some(model);
-            }
-            if is_terminal {
-                if let Some(usage) = resp.usage {
-                    self.terminal_usage = Some(usage);
+        let is_response_event = is_terminal
+            || matches!(
+                ev.event_type.as_deref(),
+                Some("response.created" | "response.in_progress")
+            );
+        if is_response_event {
+            if let Some(resp_val) = ev.response {
+                if !resp_val.is_null() {
+                    let Ok(resp) = serde_json::from_value::<OpenAiResponsesBody>(resp_val) else {
+                        self.saw_parse_error = true;
+                        return;
+                    };
+                    if let Some(model) = non_empty_string(resp.model) {
+                        self.model_id = Some(model);
+                    }
+                    if is_terminal {
+                        if let Some(usage) = resp.usage {
+                            if !usage.is_empty() {
+                                self.terminal_usage = Some(usage);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn finalize(self) -> TokenUsage {
+    fn finalize(self, skipped_oversized_lines: bool) -> TokenUsage {
         if self.saw_parse_error {
             return TokenUsage::empty(UsageExtractionStatus::ParseError, self.model_id);
         }
         let Some(usage) = self.terminal_usage else {
-            return TokenUsage::empty(UsageExtractionStatus::MissingUpstreamUsage, self.model_id);
+            let status = if skipped_oversized_lines {
+                UsageExtractionStatus::TapLimitExceeded
+            } else {
+                UsageExtractionStatus::MissingUpstreamUsage
+            };
+            return TokenUsage::empty(status, self.model_id);
         };
         usage.normalize(self.model_id, UsageExtractionStatus::Ok)
     }
@@ -657,7 +728,7 @@ impl LlmUsageTap for OpenAiResponsesUsageTap {
                     return TokenUsage::empty(UsageExtractionStatus::ParseError, None);
                 };
                 let model_id = non_empty_string(resp.model);
-                let Some(usage) = resp.usage else {
+                let Some(usage) = resp.usage.filter(|u| !u.is_empty()) else {
                     return TokenUsage::empty(
                         UsageExtractionStatus::MissingUpstreamUsage,
                         model_id,
@@ -675,28 +746,11 @@ impl LlmUsageTap for OpenAiResponsesUsageTap {
                 mut acc,
             } => {
                 parser.finish(stream_completed, &mut |ev| acc.handle_event(ev));
-                acc.finalize()
+                let skipped = parser.oversized_lines_skipped() > 0;
+                acc.finalize(skipped)
             }
         }
     }
-}
-
-fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]
@@ -807,21 +861,67 @@ mod tests {
             .is_none()
         );
 
-        // Signed / digest headers fail open to unmodified passthrough.
-        let signed_meta = OpenAiRequestMeta::from_headers([
-            ("Content-Type", "application/json"),
+        // Signed / digest headers (including RFC 9530 Content-Digest and SigV4) fail open.
+        for (hdr_name, hdr_val) in [
             ("Digest", "sha-256=abc"),
+            ("Content-Digest", "sha-256=:deadbeef:"),
+            ("Repr-Digest", "sha-256=:deadbeef:"),
+            ("Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
+            ("Authorization", "AWS4-HMAC-SHA256 Credential=abc"),
+        ] {
+            let signed_meta = OpenAiRequestMeta::from_headers([
+                ("Content-Type", "application/json"),
+                (hdr_name, hdr_val),
+            ]);
+            assert!(
+                signed_meta.has_signature_or_digest_header,
+                "header={hdr_name}"
+            );
+            assert!(
+                maybe_inject_openai_stream_usage(
+                    opt_in,
+                    UsageFormat::OpenAiChat,
+                    &signed_meta,
+                    stream_body
+                )
+                .is_none(),
+                "header={hdr_name}"
+            );
+        }
+
+        // Duplicate Content-Encoding or Content-Type headers fail open to passthrough.
+        let dup_enc = OpenAiRequestMeta::from_headers([
+            ("Content-Type", "application/json"),
+            ("Content-Encoding", "gzip"),
+            ("Content-Encoding", "identity"),
         ]);
-        assert!(signed_meta.has_signature_or_digest_header);
         assert!(
             maybe_inject_openai_stream_usage(
                 opt_in,
                 UsageFormat::OpenAiChat,
-                &signed_meta,
+                &dup_enc,
                 stream_body
             )
             .is_none()
         );
+
+        let dup_ct = OpenAiRequestMeta::from_headers([
+            ("Content-Type", "text/plain"),
+            ("Content-Type", "application/json"),
+        ]);
+        assert!(
+            maybe_inject_openai_stream_usage(opt_in, UsageFormat::OpenAiChat, &dup_ct, stream_body)
+                .is_none()
+        );
+
+        // Non-ASCII UTF-8 Authorization values straddling byte offset 5 must not panic.
+        for auth_val in ["🦀🦀", "ééé", "  🦀x"] {
+            let meta = OpenAiRequestMeta::from_headers([
+                ("Content-Type", "application/json"),
+                ("Authorization", auth_val),
+            ]);
+            assert!(!meta.has_signature_or_digest_header);
+        }
 
         // Oversized body (> max_buffered_scan_bytes) fails open to passthrough.
         let oversized = format!(

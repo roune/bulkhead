@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 brotli.workspace = true
+brotli-decompressor.workspace = true
 bulkhead-core = { path = "../bulkhead-core" }
 flate2.workspace = true
 serde.workspace = true
