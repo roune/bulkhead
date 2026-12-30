@@ -21,10 +21,13 @@ const METADATA_HOSTNAMES: &[&str] = &[
 /// AWS IPv6 EC2 Instance Metadata Service address (`fd00:ec2::254`).
 const AWS_IPV6_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
-/// Cloud metadata IPv4 addresses (`169.254.169.254` IMDS, `169.254.170.2` ECS).
+/// Cloud metadata IPv4 addresses (`169.254.169.254` IMDS, `169.254.170.2` ECS,
+/// `169.254.170.23` AWS EKS Pod Identity, `100.100.100.200` Alibaba IMDS).
 const METADATA_IPV4S: &[Ipv4Addr] = &[
     Ipv4Addr::new(169, 254, 169, 254),
     Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 170, 23),
+    Ipv4Addr::new(100, 100, 100, 200),
 ];
 
 /// Forbidden HTTP headers for `[credentials.<slot>].inject_header` (RFC-006 §3.1).
@@ -65,7 +68,7 @@ pub struct CanonicalOrigin {
 }
 
 /// Returns `true` if `ip` is a cloud metadata endpoint (including IPv4-mapped,
-/// IPv4-compatible, and NAT64 well-known IPv6 embeddings).
+/// IPv4-compatible, SIIT IPv4-translated, NAT64, and 6to4 IPv6 embeddings).
 #[must_use]
 pub fn is_metadata_ip(ip: IpAddr) -> bool {
     match ip {
@@ -82,14 +85,26 @@ pub fn is_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:a.b.c.d`),
-/// deprecated IPv4-compatible (`::a.b.c.d`), or NAT64 well-known prefix
-/// (`64:ff9b::a.b.c.d`) IPv6 addresses.
+/// Extracts an embedded IPv4 address from:
+/// - IPv4-mapped (`::ffff:a.b.c.d`)
+/// - SIIT IPv4-translated (`::ffff:0:a.b.c.d`, RFC 2765)
+/// - deprecated IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`)
+/// - NAT64 well-known prefix (`64:ff9b::a.b.c.d`, RFC 6052)
+/// - 6to4 (`2002:aabb:ccdd::/48`, RFC 3056)
 fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
     }
     let segs = v6.segments();
+    // SIIT IPv4-translated `::ffff:0:a.b.c.d` (`::ffff:0:0/96`).
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        ));
+    }
     // IPv4-compatible `::a.b.c.d` (excluding `::` and `::1`).
     if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
         return Some(Ipv4Addr::new(
@@ -106,6 +121,15 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
             (segs[6] & 0xff) as u8,
             (segs[7] >> 8) as u8,
             (segs[7] & 0xff) as u8,
+        ));
+    }
+    // 6to4 `2002:aabb:ccdd::/48` (IPv4 embedded in segments 1 and 2).
+    if segs[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
         ));
     }
     None
@@ -207,6 +231,10 @@ pub fn is_metadata_host(raw_host: &str) -> bool {
         return true;
     }
 
+    if let Ok(v4) = Ipv4Addr::from_str(stripped_dot) {
+        return is_metadata_ip(IpAddr::V4(v4));
+    }
+
     if let Some(v4) = parse_noncanonical_ipv4(stripped_dot) {
         return is_metadata_ip(IpAddr::V4(v4));
     }
@@ -214,7 +242,8 @@ pub fn is_metadata_host(raw_host: &str) -> bool {
     false
 }
 
-/// Returns `true` if `ip` is a loopback address (including IPv4-mapped loopback).
+/// Returns `true` if `ip` is a loopback address (including IPv4-mapped/embedded
+/// loopback).
 #[must_use]
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
@@ -226,7 +255,7 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` if a canonicalized host string refers to loopback
-/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+/// (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-embedded loopback).
 #[must_use]
 pub fn is_loopback_host(canonical_host: &str) -> bool {
     let h = canonical_host
@@ -240,8 +269,9 @@ pub fn is_loopback_host(canonical_host: &str) -> bool {
 }
 
 /// Validates an IP address against RFC-006 §3.2 safety floors (cloud metadata,
-/// link-local, unspecified, multicast, CGNAT, and—unless `allow_loopback`—
-/// loopback, RFC1918, and IPv6 ULA).
+/// `0.0.0.0/8`, link-local, unspecified, broadcast, multicast, CGNAT, reserved/
+/// benchmarking/documentation ranges, site-local, local NAT64, and—unless
+/// `allow_loopback`—loopback, RFC1918, and IPv6 ULA).
 pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), PolicyError> {
     if is_metadata_ip(ip) {
         return Err(PolicyError::SafetyFloorViolation {
@@ -252,16 +282,29 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
 
     let check_v4 = |v4: Ipv4Addr| -> Result<(), PolicyError> {
         let octets = v4.octets();
+        let is_this_network = octets[0] == 0;
         let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-        if v4.is_link_local()
+        let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+        let is_documentation = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+            || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+            || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
+        let is_benchmarking = octets[0] == 198 && matches!(octets[1], 18 | 19);
+        let is_reserved_future = octets[0] >= 240;
+
+        if is_this_network
+            || v4.is_link_local()
             || v4.is_unspecified()
             || v4.is_broadcast()
             || v4.is_multicast()
             || is_cgnat
+            || is_ietf_protocol
+            || is_documentation
+            || is_benchmarking
+            || is_reserved_future
         {
             return Err(PolicyError::SafetyFloorViolation {
                 rule: "safety-floor.ip-range".to_owned(),
-                detail: format!("non-routable IPv4 address '{v4}' is blocked"),
+                detail: format!("non-public IPv4 address '{v4}' is blocked"),
             });
         }
         if v4.is_loopback() && !allow_loopback {
@@ -287,13 +330,23 @@ pub fn validate_ip_safety_floor(ip: IpAddr, allow_loopback: bool) -> Result<(), 
             if let Some(v4) = extract_embedded_ipv4(v6) {
                 return check_v4(v4);
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            if v6.is_unspecified() || v6.is_multicast() || is_link_local {
+            let is_local_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_site_local
+                || is_local_nat64
+                || is_documentation
+            {
                 return Err(PolicyError::SafetyFloorViolation {
                     rule: "safety-floor.ip-range".to_owned(),
-                    detail: format!("non-routable IPv6 address '{v6}' is blocked"),
+                    detail: format!("non-public IPv6 address '{v6}' is blocked"),
                 });
             }
             if v6.is_loopback() && !allow_loopback {
@@ -362,22 +415,30 @@ pub fn validate_and_canonicalize_policy_host(
         return Ok(v6.to_string());
     }
 
-    // Standard IPv4 literal.
+    // Standard IPv4 literal (no trailing dot).
     if let Ok(v4) = Ipv4Addr::from_str(raw) {
         validate_ip_safety_floor(IpAddr::V4(v4), allow_loopback)?;
         return Ok(v4.to_string());
     }
 
-    // Reject ambiguous numeric/octal/hex IPv4 encodings.
-    if parse_noncanonical_ipv4(raw).is_some() {
+    let lower = raw.to_ascii_lowercase();
+    let had_trailing_dot = lower.ends_with('.');
+    let stripped = lower.strip_suffix('.').unwrap_or(&lower);
+
+    // Reject trailing-dot IPv4 literals (e.g. `127.0.0.1.`) and all non-canonical
+    // numeric IPv4 encodings (`2130706433`, `0x7f000001.`, `0177.0.0.1`).
+    if had_trailing_dot && Ipv4Addr::from_str(stripped).is_ok() {
+        return Err(PolicyError::InvalidConfig(format!(
+            "trailing dot is disallowed on IPv4 literal '{raw}'"
+        )));
+    }
+    if parse_noncanonical_ipv4(stripped).is_some() {
         return Err(PolicyError::InvalidConfig(format!(
             "non-canonical numeric IPv4 host '{raw}' is disallowed"
         )));
     }
 
-    // DNS hostname validation.
-    let lower = raw.to_ascii_lowercase();
-    let stripped = lower.strip_suffix('.').unwrap_or(&lower);
+    // DNS hostname validation (RFC 1123 / RFC 3696 §2).
     if stripped.is_empty() || stripped.len() > 253 {
         return Err(PolicyError::InvalidConfig(format!(
             "invalid hostname length for '{raw}'"
@@ -389,7 +450,19 @@ pub fn validate_and_canonicalize_policy_host(
         )));
     }
 
-    for label in stripped.split('.') {
+    let labels: Vec<&str> = stripped.split('.').collect();
+    // Per RFC 3696 §2 / WHATWG URL spec, a DNS top-level label cannot be all digits
+    // (also eliminates numeric IPv4 confusion).
+    if labels
+        .last()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(PolicyError::InvalidConfig(format!(
+            "invalid hostname '{raw}': final DNS label cannot be all digits"
+        )));
+    }
+
+    for label in labels {
         let bytes = label.as_bytes();
         if bytes.is_empty() || bytes.len() > 63 {
             return Err(PolicyError::InvalidConfig(format!(
@@ -460,20 +533,36 @@ pub fn canonicalize_request_host(raw: &str) -> Result<String, PolicyError> {
         return Ok(v4.to_string());
     }
 
-    if parse_noncanonical_ipv4(raw).is_some() {
+    let lower = raw.to_ascii_lowercase();
+    let had_trailing_dot = lower.ends_with('.');
+    let stripped = lower.strip_suffix('.').unwrap_or(&lower);
+
+    if had_trailing_dot && Ipv4Addr::from_str(stripped).is_ok() {
+        return Err(PolicyError::InvalidConfig(
+            "trailing dot is disallowed on IPv4 request host".to_owned(),
+        ));
+    }
+    if parse_noncanonical_ipv4(stripped).is_some() {
         return Err(PolicyError::InvalidConfig(
             "non-canonical numeric IPv4 request host".to_owned(),
         ));
     }
 
-    let lower = raw.to_ascii_lowercase();
-    let stripped = lower.strip_suffix('.').unwrap_or(&lower);
     if stripped.is_empty() || stripped.len() > 253 {
         return Err(PolicyError::InvalidConfig(
             "invalid request hostname length".to_owned(),
         ));
     }
-    for label in stripped.split('.') {
+    let labels: Vec<&str> = stripped.split('.').collect();
+    if labels
+        .last()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(PolicyError::InvalidConfig(
+            "invalid request hostname: final DNS label cannot be all digits".to_owned(),
+        ));
+    }
+    for label in labels {
         let bytes = label.as_bytes();
         if bytes.is_empty()
             || bytes.len() > 63
@@ -713,7 +802,7 @@ pub(crate) enum LexicalPath {
 
 impl LexicalPath {
     pub(crate) fn parse(raw: &str, field_name: &str) -> Result<Self, PolicyError> {
-        if raw.is_empty() || raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        if raw.is_empty() || raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
             return Err(PolicyError::InvalidConfig(format!(
                 "{field_name}: path '{raw}' is empty or contains NUL/control characters"
             )));
@@ -759,6 +848,12 @@ impl LexicalPath {
         }
     }
 
+    pub(crate) fn is_root_only(&self) -> bool {
+        match self {
+            Self::Absolute(segs) | Self::Home(segs) => segs.is_empty(),
+        }
+    }
+
     pub(crate) fn canonical_string(&self) -> String {
         match self {
             Self::Absolute(segs) => {
@@ -778,45 +873,50 @@ impl LexicalPath {
         }
     }
 
-    /// Returns `true` if `self` equals, is an ancestor of, or is a descendant of `other`.
+    /// Returns `true` if `self` equals, is an ancestor of, or is a descendant of
+    /// `other`, including case-insensitive comparison and `Home` vs
+    /// `/Users/<u/>` / `/home/<u/>` / `/root` home-relative overlap.
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Absolute(a), Self::Absolute(b)) | (Self::Home(a), Self::Home(b)) => {
-                segs_overlap(a, b)
+                segs_overlap_ci(a, b)
             }
-            _ => false,
+            _ => match (home_relative_segments(self), home_relative_segments(other)) {
+                (Some(a), Some(b)) => segs_overlap_ci(a, b),
+                _ => false,
+            },
         }
     }
 }
 
-fn segs_overlap(a: &[String], b: &[String]) -> bool {
+fn segs_overlap_ci(a: &[String], b: &[String]) -> bool {
     let min_len = a.len().min(b.len());
-    a[..min_len] == b[..min_len]
+    a[..min_len]
+        .iter()
+        .zip(&b[..min_len])
+        .all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 fn home_relative_segments(path: &LexicalPath) -> Option<&[String]> {
     match path {
         LexicalPath::Home(segs) => Some(segs.as_slice()),
         LexicalPath::Absolute(segs) => match segs.as_slice() {
-            // /Users/<user>/... or /home/<user>/...
-            [root, _, rest @ ..] if root == "Users" || root == "home" => Some(rest),
+            // /Users/<user>/... or /home/<user>/... (case-insensitive for macOS APFS)
+            [root, _, rest @ ..]
+                if root.eq_ignore_ascii_case("users") || root.eq_ignore_ascii_case("home") =>
+            {
+                Some(rest)
+            }
             // /root/...
-            [root, rest @ ..] if root == "root" => Some(rest),
+            [root, rest @ ..] if root.eq_ignore_ascii_case("root") => Some(rest),
             _ => None,
         },
     }
 }
 
-/// Validates a sandbox `extra_reads` or `extra_writes` path against broad roots
-/// and forbidden secret directories (RFC-006 §3.1, §3.2).
-pub(crate) fn validate_sandbox_extra_path(
-    raw: &str,
-    field_name: &str,
-) -> Result<LexicalPath, PolicyError> {
-    let lp = LexicalPath::parse(raw, field_name)?;
-
-    // Reject broad filesystem roots.
-    match &lp {
+/// Checks normalized lowercase segments for forbidden broad/temp/secret paths.
+fn check_forbidden_extra_segments(lp: &LexicalPath, field_name: &str) -> Result<(), PolicyError> {
+    match lp {
         LexicalPath::Absolute(segs) => {
             if segs.is_empty() {
                 return Err(PolicyError::SafetyFloorViolation {
@@ -824,19 +924,20 @@ pub(crate) fn validate_sandbox_extra_path(
                     detail: format!("{field_name}: root '/' is forbidden"),
                 });
             }
-            let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+            let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let s: Vec<&str> = lower.iter().map(String::as_str).collect();
+
             let is_broad = matches!(
                 s.as_slice(),
-                ["Users"]
+                ["users"]
                     | ["home"]
                     | ["root"]
-                    | ["tmp"]
-                    | ["private", "tmp"]
-                    | ["var", "folders"]
-                    | ["private", "var", "folders"]
-                    | ["Users", _]
+                    | ["private"]
+                    | ["var"]
+                    | ["private", "var"]
+                    | ["users", _]
                     | ["home", _]
-                    | ["Users", _, "Library"]
+                    | ["users", _, "library"]
             );
             if is_broad {
                 return Err(PolicyError::SafetyFloorViolation {
@@ -847,11 +948,12 @@ pub(crate) fn validate_sandbox_extra_path(
                     ),
                 });
             }
-            // Also block descendants of `/tmp`, `/private/tmp`, `/var/folders`, `/private/var/folders`.
             let is_forbidden_tmp = matches!(
                 s.as_slice(),
                 ["tmp", ..]
                     | ["private", "tmp", ..]
+                    | ["var", "tmp", ..]
+                    | ["private", "var", "tmp", ..]
                     | ["var", "folders", ..]
                     | ["private", "var", "folders", ..]
             );
@@ -866,8 +968,9 @@ pub(crate) fn validate_sandbox_extra_path(
             }
         }
         LexicalPath::Home(segs) => {
-            let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-            if s.is_empty() || s.as_slice() == ["Library"] {
+            let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let s: Vec<&str> = lower.iter().map(String::as_str).collect();
+            if s.is_empty() || s.as_slice() == ["library"] {
                 return Err(PolicyError::SafetyFloorViolation {
                     rule: "safety-floor.sandbox-path".to_owned(),
                     detail: format!(
@@ -879,16 +982,17 @@ pub(crate) fn validate_sandbox_extra_path(
         }
     }
 
-    // Reject forbidden secret paths (or any path inside them).
-    if let Some(rel) = home_relative_segments(&lp) {
-        let s: Vec<&str> = rel.iter().map(String::as_str).collect();
+    // Reject forbidden secret directories (case-insensitive for macOS APFS).
+    if let Some(rel) = home_relative_segments(lp) {
+        let lower: Vec<String> = rel.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let s: Vec<&str> = lower.iter().map(String::as_str).collect();
         let is_secret_dir = matches!(
             s.as_slice(),
             [".ssh", ..]
                 | [".aws", ..]
                 | [".gnupg", ..]
                 | [".kube", ..]
-                | ["Library", "Keychains", ..]
+                | ["library", "keychains", ..]
         );
         if is_secret_dir {
             return Err(PolicyError::SafetyFloorViolation {
@@ -901,6 +1005,17 @@ pub(crate) fn validate_sandbox_extra_path(
         }
     }
 
+    Ok(())
+}
+
+/// Validates a sandbox `extra_reads` or `extra_writes` path against broad roots
+/// and forbidden secret directories (RFC-006 §3.1, §3.2).
+pub(crate) fn validate_sandbox_extra_path(
+    raw: &str,
+    field_name: &str,
+) -> Result<LexicalPath, PolicyError> {
+    let lp = LexicalPath::parse(raw, field_name)?;
+    check_forbidden_extra_segments(&lp, field_name)?;
     Ok(lp)
 }
 
@@ -915,23 +1030,30 @@ pub(crate) fn validate_audit_state_dir(
 
     match &lp {
         LexicalPath::Absolute(segs) => {
-            let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+            let lower: Vec<String> = segs.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let s: Vec<&str> = lower.iter().map(String::as_str).collect();
             let forbidden = matches!(
                 s.as_slice(),
                 [] | ["tmp", ..]
                     | ["private", "tmp", ..]
+                    | ["var", "tmp", ..]
+                    | ["private", "var", "tmp", ..]
                     | ["var", "folders", ..]
                     | ["private", "var", "folders", ..]
-                    | ["Users"]
+                    | ["private"]
+                    | ["var"]
+                    | ["private", "var"]
+                    | ["root"]
+                    | ["users"]
                     | ["home"]
-                    | ["Users", _]
+                    | ["users", _]
                     | ["home", _]
             );
             if forbidden {
                 return Err(PolicyError::SafetyFloorViolation {
                     rule: "safety-floor.audit-state-dir".to_owned(),
                     detail: format!(
-                        "audit.state_dir '{}' cannot reside in root, home root, /tmp, or /var/folders",
+                        "audit.state_dir '{}' cannot reside in root, home root, /var, /tmp, or /var/folders",
                         lp.canonical_string()
                     ),
                 });
@@ -965,17 +1087,30 @@ pub(crate) fn validate_audit_state_dir(
 /// Runtime host-side path overlap guard using filesystem `canonicalize()` when
 /// paths exist on disk (RFC-006 §3.1, §8.1).
 ///
-/// Downstream crates (`bulkhead-cli`, `bulkhead-watch`) call this before
-/// launching the sandbox with the concrete `workspace_dir`, sandbox `HOME`, and
-/// sandbox `TMPDIR`.
+/// Rejects relative paths fail-closed, resolves `.`/`..` and parent symlinks
+/// before comparing, and verifies `state_dir` is disjoint from shared temp
+/// directories and every sandbox path (`workspace_dir`, sandbox `HOME`/`TMPDIR`,
+/// `extra_reads`, `extra_writes`).
 pub fn validate_runtime_path_disjointness(
     state_dir: &Path,
     sandbox_paths: &[&Path],
 ) -> Result<(), PolicyError> {
+    if !state_dir.is_absolute() {
+        return Err(PolicyError::SafetyFloorViolation {
+            rule: "safety-floor.audit-state-dir".to_owned(),
+            detail: format!(
+                "audit.state_dir '{}' must be an absolute path at runtime",
+                state_dir.display()
+            ),
+        });
+    }
     let resolved_state = canonicalize_or_lexical(state_dir);
+
     for forbidden_root in [
         Path::new("/tmp"),
         Path::new("/private/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/private/var/tmp"),
         Path::new("/var/folders"),
         Path::new("/private/var/folders"),
     ] {
@@ -991,7 +1126,17 @@ pub fn validate_runtime_path_disjointness(
             });
         }
     }
+
     for sp in sandbox_paths {
+        if !sp.is_absolute() {
+            return Err(PolicyError::SafetyFloorViolation {
+                rule: "safety-floor.sandbox-path".to_owned(),
+                detail: format!(
+                    "sandbox path '{}' must be absolute at runtime",
+                    sp.display()
+                ),
+            });
+        }
         let resolved_sp = canonicalize_or_lexical(sp);
         if paths_overlap(&resolved_state, &resolved_sp) {
             return Err(PolicyError::SafetyFloorViolation {
@@ -1007,15 +1152,74 @@ pub fn validate_runtime_path_disjointness(
     Ok(())
 }
 
+/// Runtime host-side `canonicalize()` validator for sandbox `extra_reads` /
+/// `extra_writes` paths (RFC-006 §3.1), catching symlinks such as
+/// `~/safe-link -> ~/.ssh` or `~/safe-link -> $HOME`.
+pub fn validate_runtime_sandbox_extra_path(
+    path: &Path,
+    home_dir: Option<&Path>,
+) -> Result<(), PolicyError> {
+    if !path.is_absolute() {
+        return Err(PolicyError::SafetyFloorViolation {
+            rule: "safety-floor.sandbox-path".to_owned(),
+            detail: format!("sandbox extra path '{}' must be absolute", path.display()),
+        });
+    }
+    let resolved = canonicalize_or_lexical(path);
+    let resolved_str = resolved
+        .to_str()
+        .ok_or_else(|| PolicyError::SafetyFloorViolation {
+            rule: "safety-floor.sandbox-path".to_owned(),
+            detail: "sandbox extra path is not valid UTF-8".to_owned(),
+        })?;
+    let lp = LexicalPath::parse(resolved_str, "sandbox.extra_path")?;
+    check_forbidden_extra_segments(&lp, "sandbox.extra_path")?;
+
+    if let Some(home) = home_dir {
+        if !home.is_absolute() {
+            return Err(PolicyError::InvalidConfig(
+                "home_dir must be an absolute path".to_owned(),
+            ));
+        }
+        let resolved_home = canonicalize_or_lexical(home);
+        if resolved == resolved_home {
+            return Err(PolicyError::SafetyFloorViolation {
+                rule: "safety-floor.sandbox-path".to_owned(),
+                detail: format!(
+                    "sandbox extra path '{}' resolves to $HOME",
+                    resolved.display()
+                ),
+            });
+        }
+        if let Ok(rel) = resolved.strip_prefix(&resolved_home) {
+            let rel_segs: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(os) => os.to_str().map(str::to_owned),
+                    _ => None,
+                })
+                .collect();
+            let home_lp = LexicalPath::Home(rel_segs);
+            check_forbidden_extra_segments(&home_lp, "sandbox.extra_path")?;
+        }
+    }
+
+    Ok(())
+}
+
 fn canonicalize_or_lexical(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    // Canonicalize the deepest existing ancestor if present, then append the
-    // lexical suffix so symlinks on parent directories (e.g. /var -> /private/var)
-    // are still resolved.
+    // Lexically resolve `.` and `..` first so `file_name()` never returns
+    // `None` on trailing `..` components when walking up to the deepest
+    // existing ancestor.
+    let lexical = normalize_lexical_pathbuf(path);
+    if let Ok(canon) = std::fs::canonicalize(&lexical) {
+        return canon;
+    }
     let mut missing_suffix = Vec::new();
-    let mut cursor = path.to_path_buf();
+    let mut cursor = lexical;
     while !cursor.exists() {
         let Some(name) = cursor.file_name() else {
             break;
@@ -1047,5 +1251,16 @@ fn normalize_lexical_pathbuf(path: &Path) -> PathBuf {
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    let sa = norm(a);
+    let sb = norm(b);
+    let min_len = sa.len().min(sb.len());
+    sa[..min_len] == sb[..min_len]
 }

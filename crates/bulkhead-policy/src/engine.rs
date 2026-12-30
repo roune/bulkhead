@@ -33,6 +33,7 @@ pub struct CompiledPolicy {
     pattern_b_hosts: BTreeSet<String>,
     passthrough_hosts: BTreeSet<String>,
     pattern_b_host_slots: BTreeMap<String, Vec<CredentialSlot>>,
+    pattern_b_host_all_require_placeholder: BTreeSet<String>,
 }
 
 impl CompiledPolicy {
@@ -62,6 +63,7 @@ impl CompiledPolicy {
         let mut pattern_b_hosts = BTreeSet::new();
         let mut passthrough_hosts = BTreeSet::new();
         let mut pattern_b_host_slots: BTreeMap<String, Vec<CredentialSlot>> = BTreeMap::new();
+        let mut pattern_b_host_all_require: BTreeMap<String, bool> = BTreeMap::new();
 
         for route in &config.routes {
             match (&route.transport, &route.target) {
@@ -84,6 +86,15 @@ impl CompiledPolicy {
                 }
                 (TransportMode::PatternB, RouteTarget::Host { host }) => {
                     pattern_b_hosts.insert(host.clone());
+                    let route_requires_ph = route
+                        .credential
+                        .as_ref()
+                        .and_then(|slot| config.credentials.get(slot))
+                        .is_some_and(|cred| cred.require_placeholder);
+                    pattern_b_host_all_require
+                        .entry(host.clone())
+                        .and_modify(|all_req| *all_req = *all_req && route_requires_ph)
+                        .or_insert(route_requires_ph);
                     if let Some(ref slot) = route.credential {
                         let slots = pattern_b_host_slots.entry(host.clone()).or_default();
                         if !slots.contains(slot) {
@@ -98,6 +109,11 @@ impl CompiledPolicy {
             }
         }
 
+        let pattern_b_host_all_require_placeholder: BTreeSet<String> = pattern_b_host_all_require
+            .into_iter()
+            .filter_map(|(host, all_req)| all_req.then_some(host))
+            .collect();
+
         Ok(Self {
             config,
             identity,
@@ -105,6 +121,7 @@ impl CompiledPolicy {
             pattern_b_hosts,
             passthrough_hosts,
             pattern_b_host_slots,
+            pattern_b_host_all_require_placeholder,
         })
     }
 
@@ -410,9 +427,30 @@ impl PolicyEngine for CompiledPolicy {
             &req.method,
             &normalized_path,
         ) {
+            // Route-level cross-slot and uncredentialed-route placeholder check
+            // (prevents presenting slot A's placeholder on a same-host route bound
+            // to slot B or on an uncredentialed route).
+            if let Some(ref presented) = req.credential_slot {
+                if req.placeholder_valid != Some(false)
+                    && route.credential.as_ref() != Some(presented)
+                {
+                    return Ok(Decision::Tripwire {
+                        kind: TripwireKind::PlaceholderExfil,
+                        rule_id: "safety-floor.placeholder".to_owned(),
+                        detail: format!(
+                            "placeholder for slot '{presented}' is not bound to matched route '{}'",
+                            route.id
+                        ),
+                    });
+                }
+            }
+
             if let Some(ref slot) = route.credential {
                 if let Some(cred) = self.config.credentials.get(slot) {
-                    if cred.require_placeholder && req.placeholder_valid != Some(true) {
+                    if cred.require_placeholder
+                        && (req.placeholder_valid != Some(true)
+                            || req.credential_slot.as_ref() != Some(slot))
+                    {
                         return Ok(Decision::Deny {
                             rule_id: route.id.clone(),
                             reason: DecisionReason::MissingPlaceholder,
@@ -450,7 +488,8 @@ impl PolicyEngine for CompiledPolicy {
                         .credentials
                         .get(slot)
                         .is_some_and(|c| c.require_placeholder)
-                        && req.placeholder_valid != Some(true)
+                        && (req.placeholder_valid != Some(true)
+                            || req.credential_slot.as_ref() != Some(slot))
                     {
                         return Ok(Decision::Deny {
                             rule_id: "default-deny-route".to_owned(),
@@ -460,15 +499,26 @@ impl PolicyEngine for CompiledPolicy {
                     }
                 }
             }
-        } else if req.transport == TransportMode::PatternB
-            && req.placeholder_valid == Some(false)
-            && self.pattern_b_host_requires_placeholder(&canonical_host)
-        {
-            return Ok(Decision::Deny {
-                rule_id: "default-deny-route".to_owned(),
-                reason: DecisionReason::MissingPlaceholder,
-                status_code: 401,
-            });
+        } else if req.transport == TransportMode::PatternB {
+            let all_require = self
+                .pattern_b_host_all_require_placeholder
+                .contains(&canonical_host);
+            let any_requires = self.pattern_b_host_requires_placeholder(&canonical_host);
+            let valid_for_host_slot = req.placeholder_valid == Some(true)
+                && req.credential_slot.as_ref().is_some_and(|slot| {
+                    self.pattern_b_host_slots
+                        .get(&canonical_host)
+                        .is_some_and(|slots| slots.contains(slot))
+                });
+            if (all_require && !valid_for_host_slot)
+                || (any_requires && req.placeholder_valid == Some(false))
+            {
+                return Ok(Decision::Deny {
+                    rule_id: "default-deny-route".to_owned(),
+                    reason: DecisionReason::MissingPlaceholder,
+                    status_code: 401,
+                });
+            }
         }
 
         let rule_id = if self.target_allows_any_route(req.transport, &canonical_host) {

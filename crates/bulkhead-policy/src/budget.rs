@@ -124,7 +124,7 @@ impl RetryTracker {
         if let Some(pos) = guard.iter().position(|existing| existing == &key) {
             let entry = guard.remove(pos).expect("position validated within deque");
             guard.push_back(entry);
-            self.amplification_count.fetch_add(1, Ordering::AcqRel);
+            BudgetState::saturating_add(&self.amplification_count, 1);
             return true;
         }
 
@@ -191,8 +191,10 @@ struct BudgetState {
     token_overshoot: AtomicU64,
     // Autonomous duration in exact milliseconds.
     autonomous_active_ms: AtomicU64,
-    // Serializes dual-cap (class + global) call reservation when both caps exist.
-    dual_call_lock: Mutex<()>,
+    // Serializes call reservation & refund whenever `global.max_calls` is active,
+    // preventing TOCTOU overshoot across mixed capped/uncapped classes and
+    // preventing partial-refund races.
+    global_call_lock: Mutex<()>,
     // Recorded breach sets for `BudgetSummary`.
     breached: Mutex<BTreeSet<BudgetBreach>>,
     would_breach: Mutex<BTreeSet<BudgetBreach>>,
@@ -204,20 +206,40 @@ impl BudgetState {
         &self.classes[class_index(class)]
     }
 
-    fn record_breach(&self, mode: PolicyMode, scope: BudgetScope, dimension: BudgetDimension) {
-        let entry = BudgetBreach { scope, dimension };
-        match mode {
-            PolicyMode::Enforce => {
-                self.breached
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(entry);
-            }
-            PolicyMode::Audit => {
-                self.would_breach
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(entry);
+    fn has_global_call_cap(&self) -> bool {
+        self.budgets
+            .get(BudgetScope::Global)
+            .and_then(|l| l.max_calls)
+            .is_some()
+    }
+
+    fn record_breaches(&self, mode: PolicyMode, hits: &[CapHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let target = match mode {
+            PolicyMode::Enforce => &self.breached,
+            PolicyMode::Audit => &self.would_breach,
+        };
+        let mut guard = target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for hit in hits {
+            guard.insert(BudgetBreach {
+                scope: hit.scope,
+                dimension: hit.dimension,
+            });
+        }
+    }
+
+    /// Overflow-safe saturating atomic addition returning the new value.
+    fn saturating_add(counter: &AtomicU64, delta: u64) -> u64 {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(delta);
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return next,
+                Err(observed) => cur = observed,
             }
         }
     }
@@ -328,6 +350,19 @@ impl CallReservation {
         if !self.is_billed() || self.state.accounting.charge_on_upstream_5xx {
             return false;
         }
+        // Hold `global_call_lock` when `global.max_calls` is configured so
+        // class and global counters decrement atomically with respect to
+        // concurrent reservations.
+        let _guard = if self.state.has_global_call_cap() {
+            Some(
+                self.state
+                    .global_call_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
         if self.charged_class {
             BudgetState::saturating_decrement(
                 &self.state.class_counters(self.traffic_class).admitted_calls,
@@ -336,10 +371,14 @@ impl CallReservation {
         if self.charged_global {
             BudgetState::saturating_decrement(&self.state.global_admitted_calls);
         }
-        self.state
-            .class_counters(self.traffic_class)
-            .upstream_5xx_refunded_calls
-            .fetch_add(1, Ordering::AcqRel);
+        drop(_guard);
+        BudgetState::saturating_add(
+            &self
+                .state
+                .class_counters(self.traffic_class)
+                .upstream_5xx_refunded_calls,
+            1,
+        );
         true
     }
 
@@ -468,7 +507,7 @@ impl BudgetManager {
                 charged_total_tokens: AtomicU64::new(0),
                 token_overshoot: AtomicU64::new(0),
                 autonomous_active_ms: AtomicU64::new(0),
-                dual_call_lock: Mutex::new(()),
+                global_call_lock: Mutex::new(()),
                 breached: Mutex::new(BTreeSet::new()),
                 would_breach: Mutex::new(BTreeSet::new()),
                 retry_tracker: RetryTracker::with_capacity(retry_capacity),
@@ -484,25 +523,26 @@ impl BudgetManager {
             && req.endpoint_role == Some(EndpointRole::Auxiliary)
             && !self.state.accounting.count_auxiliary_llm_calls;
 
-        // 1. Evaluate non-call budget dimensions first (autonomous minutes,
-        // LLM tokens, egress bytes) so exhausted dimensions never leak call slots.
-        if let Some(hit) = self.check_non_call_caps(req, is_auxiliary_exempt) {
-            return self.handle_non_call_hit(req, is_auxiliary_exempt, hit);
+        // 1. Collect all pre-existing non-call cap hits (autonomous minutes,
+        // LLM tokens, egress bytes).
+        let mut hits = self.collect_non_call_hits(req, is_auxiliary_exempt);
+
+        // 2. If non-call caps are already breached:
+        if !hits.is_empty() {
+            return self.handle_non_call_hits(req, is_auxiliary_exempt, hits);
         }
 
-        // 2. Auxiliary LLM calls skip call caps when `count_auxiliary_llm_calls = false`.
+        // 3. Auxiliary LLM calls skip call caps when `count_auxiliary_llm_calls = false`.
         if is_auxiliary_exempt {
-            self.state
-                .llm_auxiliary_calls
-                .fetch_add(1, Ordering::AcqRel);
+            BudgetState::saturating_add(&self.state.llm_auxiliary_calls, 1);
             return BudgetOutcome::Admitted(CallReservation::unbilled(
                 Arc::clone(&self.state),
                 req.traffic_class,
             ));
         }
 
-        // 3. Atomic non-refilling call slot reservation across `<class>` and `global`.
-        self.reserve_call_slots(req)
+        // 4. Atomic non-refilling call slot reservation across `<class>` and `global`.
+        self.reserve_call_slots(req, &mut hits)
     }
 
     /// Records passively extracted canonical LLM token usage after (or during)
@@ -526,37 +566,17 @@ impl BudgetManager {
         let chargeable_out = usage.output_tokens;
         let chargeable_total = chargeable_in.saturating_add(chargeable_out);
 
-        self.state
-            .raw_input_tokens
-            .fetch_add(usage.input_tokens, Ordering::AcqRel);
-        self.state
-            .raw_output_tokens
-            .fetch_add(usage.output_tokens, Ordering::AcqRel);
-        self.state
-            .raw_cache_read_tokens
-            .fetch_add(usage.cache_read_tokens, Ordering::AcqRel);
-        self.state
-            .raw_cache_write_tokens
-            .fetch_add(usage.cache_write_tokens, Ordering::AcqRel);
-        self.state
-            .raw_reasoning_tokens
-            .fetch_add(usage.reasoning_tokens, Ordering::AcqRel);
+        BudgetState::saturating_add(&self.state.raw_input_tokens, usage.input_tokens);
+        BudgetState::saturating_add(&self.state.raw_output_tokens, usage.output_tokens);
+        BudgetState::saturating_add(&self.state.raw_cache_read_tokens, usage.cache_read_tokens);
+        BudgetState::saturating_add(&self.state.raw_cache_write_tokens, usage.cache_write_tokens);
+        BudgetState::saturating_add(&self.state.raw_reasoning_tokens, usage.reasoning_tokens);
 
-        let new_in = self
-            .state
-            .charged_input_tokens
-            .fetch_add(chargeable_in, Ordering::AcqRel)
-            .saturating_add(chargeable_in);
-        let new_out = self
-            .state
-            .charged_output_tokens
-            .fetch_add(chargeable_out, Ordering::AcqRel)
-            .saturating_add(chargeable_out);
-        let new_total = self
-            .state
-            .charged_total_tokens
-            .fetch_add(chargeable_total, Ordering::AcqRel)
-            .saturating_add(chargeable_total);
+        let new_in = BudgetState::saturating_add(&self.state.charged_input_tokens, chargeable_in);
+        let new_out =
+            BudgetState::saturating_add(&self.state.charged_output_tokens, chargeable_out);
+        let new_total =
+            BudgetState::saturating_add(&self.state.charged_total_tokens, chargeable_total);
 
         let strict_gte =
             self.state.accounting.token_enforcement == TokenEnforcement::MidStreamCutoff;
@@ -610,7 +630,7 @@ impl BudgetManager {
         let Some(hit) = select_highest_priority_hit(&hits) else {
             return Ok(None);
         };
-        self.state.record_breach(mode, hit.scope, hit.dimension);
+        self.state.record_breaches(mode, &hits);
         Ok(Some(hit_to_decision(hit, mode)))
     }
 
@@ -623,17 +643,9 @@ impl BudgetManager {
         bytes: u64,
         mode: PolicyMode,
     ) -> Option<Decision> {
-        let new_class = self
-            .state
-            .class_counters(class)
-            .egress_bytes
-            .fetch_add(bytes, Ordering::AcqRel)
-            .saturating_add(bytes);
-        let new_global = self
-            .state
-            .global_egress_bytes
-            .fetch_add(bytes, Ordering::AcqRel)
-            .saturating_add(bytes);
+        let new_class =
+            BudgetState::saturating_add(&self.state.class_counters(class).egress_bytes, bytes);
+        let new_global = BudgetState::saturating_add(&self.state.global_egress_bytes, bytes);
 
         let mut hits = Vec::new();
         if let Some(limit) = self.state.budgets.get(BudgetScope::Global) {
@@ -660,12 +672,12 @@ impl BudgetManager {
         }
 
         let hit = select_highest_priority_hit(&hits)?;
-        self.state.record_breach(mode, hit.scope, hit.dimension);
+        self.state.record_breaches(mode, &hits);
         Some(hit_to_decision(hit, mode))
     }
 
-    /// Updates cumulative `autonomous_active_ms` monotonically and checks
-    /// configured `max_autonomous_minutes` caps.
+    /// Updates cumulative `autonomous_active_ms` monotonically and checks all
+    /// configured `max_autonomous_minutes` caps across global and class scopes.
     ///
     /// Returns `Some(Decision)` when an autonomous-minute cap is reached.
     pub fn record_autonomous_ms(&self, elapsed_ms: u64, mode: PolicyMode) -> Option<Decision> {
@@ -676,11 +688,11 @@ impl BudgetManager {
         let current = prev.max(elapsed_ms);
 
         let mut hits = Vec::new();
-        if let Some(limit) = self.state.budgets.get(BudgetScope::Global) {
+        for (&scope, limit) in &self.state.budgets.scopes {
             if let Some(max_ms) = limit.max_autonomous_ms {
                 if current >= max_ms {
                     hits.push(CapHit {
-                        scope: BudgetScope::Global,
+                        scope,
                         dimension: BudgetDimension::AutonomousMinutes,
                         exhaustion: limit.on_exhausted,
                     });
@@ -689,7 +701,7 @@ impl BudgetManager {
         }
 
         let hit = select_highest_priority_hit(&hits)?;
-        self.state.record_breach(mode, hit.scope, hit.dimension);
+        self.state.record_breaches(mode, &hits);
         Some(hit_to_decision(hit, mode))
     }
 
@@ -761,6 +773,36 @@ impl BudgetManager {
     #[must_use]
     pub fn global_egress_bytes(&self) -> u64 {
         self.state.global_egress_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns canonical raw input tokens recorded so far (inclusive of cache).
+    #[must_use]
+    pub fn raw_input_tokens(&self) -> u64 {
+        self.state.raw_input_tokens.load(Ordering::Acquire)
+    }
+
+    /// Returns canonical raw output tokens recorded so far (inclusive of reasoning).
+    #[must_use]
+    pub fn raw_output_tokens(&self) -> u64 {
+        self.state.raw_output_tokens.load(Ordering::Acquire)
+    }
+
+    /// Returns canonical raw cache-read prompt tokens recorded so far.
+    #[must_use]
+    pub fn raw_cache_read_tokens(&self) -> u64 {
+        self.state.raw_cache_read_tokens.load(Ordering::Acquire)
+    }
+
+    /// Returns canonical raw cache-write prompt tokens recorded so far.
+    #[must_use]
+    pub fn raw_cache_write_tokens(&self) -> u64 {
+        self.state.raw_cache_write_tokens.load(Ordering::Acquire)
+    }
+
+    /// Returns canonical raw reasoning output tokens recorded so far.
+    #[must_use]
+    pub fn raw_reasoning_tokens(&self) -> u64 {
+        self.state.raw_reasoning_tokens.load(Ordering::Acquire)
     }
 
     /// Returns budget-chargeable input tokens recorded so far.
@@ -854,7 +896,6 @@ impl BudgetManager {
             .copied()
             .collect();
 
-        // Keep TRAFFIC_CLASSES referenced so array sizing stays synchronized.
         debug_assert_eq!(TRAFFIC_CLASSES.len(), self.state.classes.len());
 
         BudgetSummary {
@@ -866,11 +907,11 @@ impl BudgetManager {
         }
     }
 
-    fn check_non_call_caps(
+    fn collect_non_call_hits(
         &self,
         req: &BudgetCheckRequest<'_>,
         is_auxiliary_exempt: bool,
-    ) -> Option<CapHit> {
+    ) -> Vec<CapHit> {
         let mut hits = Vec::new();
         let auto_ms = self.autonomous_active_ms();
 
@@ -968,60 +1009,114 @@ impl BudgetManager {
             );
         }
 
-        select_highest_priority_hit(&hits)
+        hits
     }
 
-    fn handle_non_call_hit(
+    fn handle_non_call_hits(
         &self,
         req: &BudgetCheckRequest<'_>,
         is_auxiliary_exempt: bool,
-        hit: CapHit,
+        mut hits: Vec<CapHit>,
     ) -> BudgetOutcome {
-        self.state.record_breach(req.mode, hit.scope, hit.dimension);
+        let class_scope = BudgetScope::Class(req.traffic_class);
+        let class_limit = self.state.budgets.get(class_scope);
+        let global_limit = self.state.budgets.get(BudgetScope::Global);
         let class_counters = self.state.class_counters(req.traffic_class);
 
         match req.mode {
             PolicyMode::Enforce => {
-                class_counters
-                    .budget_rejected_calls
-                    .fetch_add(1, Ordering::AcqRel);
+                // Also inspect already-exhausted call caps so a `HardStop` call cap
+                // cannot be masked by a soft non-call denial (e.g. SoftDeny403 tokens),
+                // and all breached dimensions are recorded in `BudgetSummary`.
+                if !is_auxiliary_exempt {
+                    if let Some(limit) = global_limit {
+                        if let Some(cap) = limit.max_calls {
+                            if self.global_admitted_calls() >= cap {
+                                hits.push(CapHit {
+                                    scope: BudgetScope::Global,
+                                    dimension: BudgetDimension::Calls,
+                                    exhaustion: limit.on_exhausted,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(limit) = class_limit {
+                        if let Some(cap) = limit.max_calls {
+                            if self.admitted_calls(req.traffic_class) >= cap {
+                                hits.push(CapHit {
+                                    scope: class_scope,
+                                    dimension: BudgetDimension::Calls,
+                                    exhaustion: limit.on_exhausted,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let winner = select_highest_priority_hit(&hits).expect("hits is non-empty");
+                self.state.record_breaches(PolicyMode::Enforce, &hits);
+                BudgetState::saturating_add(&class_counters.budget_rejected_calls, 1);
                 self.state.retry_tracker.record_rejection(RetryKey::new(
                     req.host,
                     req.method.clone(),
                     req.normalized_path,
                 ));
                 BudgetOutcome::Rejected(Decision::BudgetExceeded {
-                    scope: hit.scope,
-                    dimension: hit.dimension,
-                    exhaustion: hit.exhaustion,
+                    scope: winner.scope,
+                    dimension: winner.dimension,
+                    exhaustion: winner.exhaustion,
                 })
             }
             PolicyMode::Audit => {
-                class_counters
-                    .would_exceed_budget_calls
-                    .fetch_add(1, Ordering::AcqRel);
                 let reservation = if is_auxiliary_exempt {
-                    self.state
-                        .llm_auxiliary_calls
-                        .fetch_add(1, Ordering::AcqRel);
+                    BudgetState::saturating_add(&self.state.llm_auxiliary_calls, 1);
                     CallReservation::unbilled(Arc::clone(&self.state), req.traffic_class)
                 } else {
-                    class_counters.admitted_calls.fetch_add(1, Ordering::AcqRel);
-                    self.state
-                        .global_admitted_calls
-                        .fetch_add(1, Ordering::AcqRel);
+                    let new_class = BudgetState::saturating_add(&class_counters.admitted_calls, 1);
+                    let new_global =
+                        BudgetState::saturating_add(&self.state.global_admitted_calls, 1);
+                    if let Some(limit) = global_limit {
+                        if let Some(cap) = limit.max_calls {
+                            if new_global > cap {
+                                hits.push(CapHit {
+                                    scope: BudgetScope::Global,
+                                    dimension: BudgetDimension::Calls,
+                                    exhaustion: limit.on_exhausted,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(limit) = class_limit {
+                        if let Some(cap) = limit.max_calls {
+                            if new_class > cap {
+                                hits.push(CapHit {
+                                    scope: class_scope,
+                                    dimension: BudgetDimension::Calls,
+                                    exhaustion: limit.on_exhausted,
+                                });
+                            }
+                        }
+                    }
                     CallReservation::billed(Arc::clone(&self.state), req.traffic_class, true, true)
                 };
+
+                let winner = select_highest_priority_hit(&hits).expect("hits is non-empty");
+                self.state.record_breaches(PolicyMode::Audit, &hits);
+                BudgetState::saturating_add(&class_counters.would_exceed_budget_calls, 1);
                 BudgetOutcome::WouldExceed {
-                    scope: hit.scope,
-                    dimension: hit.dimension,
+                    scope: winner.scope,
+                    dimension: winner.dimension,
                     reservation,
                 }
             }
         }
     }
 
-    fn reserve_call_slots(&self, req: &BudgetCheckRequest<'_>) -> BudgetOutcome {
+    fn reserve_call_slots(
+        &self,
+        req: &BudgetCheckRequest<'_>,
+        hits: &mut Vec<CapHit>,
+    ) -> BudgetOutcome {
         let class_scope = BudgetScope::Class(req.traffic_class);
         let class_limit = self.state.budgets.get(class_scope);
         let global_limit = self.state.budgets.get(BudgetScope::Global);
@@ -1032,17 +1127,9 @@ impl BudgetManager {
         let class_counters = self.state.class_counters(req.traffic_class);
 
         if req.mode == PolicyMode::Audit {
-            let new_class = class_counters
-                .admitted_calls
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            let new_global = self
-                .state
-                .global_admitted_calls
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
+            let new_class = BudgetState::saturating_add(&class_counters.admitted_calls, 1);
+            let new_global = BudgetState::saturating_add(&self.state.global_admitted_calls, 1);
 
-            let mut hits = Vec::new();
             if let (Some(limit), Some(cap)) = (global_limit, global_cap) {
                 if new_global > cap {
                     hits.push(CapHit {
@@ -1064,15 +1151,12 @@ impl BudgetManager {
 
             let reservation =
                 CallReservation::billed(Arc::clone(&self.state), req.traffic_class, true, true);
-            if let Some(hit) = select_highest_priority_hit(&hits) {
-                self.state
-                    .record_breach(PolicyMode::Audit, hit.scope, hit.dimension);
-                class_counters
-                    .would_exceed_budget_calls
-                    .fetch_add(1, Ordering::AcqRel);
+            if let Some(winner) = select_highest_priority_hit(hits) {
+                self.state.record_breaches(PolicyMode::Audit, hits);
+                BudgetState::saturating_add(&class_counters.would_exceed_budget_calls, 1);
                 return BudgetOutcome::WouldExceed {
-                    scope: hit.scope,
-                    dimension: hit.dimension,
+                    scope: winner.scope,
+                    dimension: winner.dimension,
                     reservation,
                 };
             }
@@ -1080,79 +1164,27 @@ impl BudgetManager {
         }
 
         // Enforce mode: atomic non-refilling reservation with zero TOCTOU overshoot.
-        match (class_cap, global_cap) {
-            (None, None) => {
-                class_counters.admitted_calls.fetch_add(1, Ordering::AcqRel);
-                self.state
-                    .global_admitted_calls
-                    .fetch_add(1, Ordering::AcqRel);
-                BudgetOutcome::Admitted(CallReservation::billed(
-                    Arc::clone(&self.state),
-                    req.traffic_class,
-                    true,
-                    true,
-                ))
-            }
-            (Some(c_cap), None) => {
-                if BudgetState::try_reserve_single(&class_counters.admitted_calls, c_cap) {
-                    self.state
-                        .global_admitted_calls
-                        .fetch_add(1, Ordering::AcqRel);
-                    BudgetOutcome::Admitted(CallReservation::billed(
-                        Arc::clone(&self.state),
-                        req.traffic_class,
-                        true,
-                        true,
-                    ))
-                } else {
-                    self.reject_call(
-                        req,
-                        CapHit {
-                            scope: class_scope,
-                            dimension: BudgetDimension::Calls,
-                            exhaustion: class_limit.expect("cap exists").on_exhausted,
-                        },
-                    )
-                }
-            }
-            (None, Some(g_cap)) => {
-                if BudgetState::try_reserve_single(&self.state.global_admitted_calls, g_cap) {
-                    class_counters.admitted_calls.fetch_add(1, Ordering::AcqRel);
-                    BudgetOutcome::Admitted(CallReservation::billed(
-                        Arc::clone(&self.state),
-                        req.traffic_class,
-                        true,
-                        true,
-                    ))
-                } else {
-                    self.reject_call(
-                        req,
-                        CapHit {
-                            scope: BudgetScope::Global,
-                            dimension: BudgetDimension::Calls,
-                            exhaustion: global_limit.expect("cap exists").on_exhausted,
-                        },
-                    )
-                }
-            }
-            (Some(c_cap), Some(g_cap)) => {
-                let _guard = self
-                    .state
-                    .dual_call_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Whenever `global.max_calls` is configured, serialize all call reservations
+        // (and dual refunds) under `global_call_lock` so mixed capped/uncapped
+        // traffic classes cannot race and overshoot `global.max_calls`.
+        if let Some(g_cap) = global_cap {
+            let _guard = self
+                .state
+                .global_call_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-                let c_used = class_counters.admitted_calls.load(Ordering::Acquire);
-                let g_used = self.state.global_admitted_calls.load(Ordering::Acquire);
+            let c_used = class_counters.admitted_calls.load(Ordering::Acquire);
+            let g_used = self.state.global_admitted_calls.load(Ordering::Acquire);
 
-                let mut hits = Vec::new();
-                if g_used >= g_cap {
-                    hits.push(CapHit {
-                        scope: BudgetScope::Global,
-                        dimension: BudgetDimension::Calls,
-                        exhaustion: global_limit.expect("cap exists").on_exhausted,
-                    });
-                }
+            if g_used >= g_cap {
+                hits.push(CapHit {
+                    scope: BudgetScope::Global,
+                    dimension: BudgetDimension::Calls,
+                    exhaustion: global_limit.expect("cap exists").on_exhausted,
+                });
+            }
+            if let Some(c_cap) = class_cap {
                 if c_used >= c_cap {
                     hits.push(CapHit {
                         scope: class_scope,
@@ -1160,17 +1192,29 @@ impl BudgetManager {
                         exhaustion: class_limit.expect("cap exists").on_exhausted,
                     });
                 }
-                if let Some(hit) = select_highest_priority_hit(&hits) {
-                    drop(_guard);
-                    return self.reject_call(req, hit);
-                }
-
-                class_counters.admitted_calls.fetch_add(1, Ordering::AcqRel);
-                self.state
-                    .global_admitted_calls
-                    .fetch_add(1, Ordering::AcqRel);
+            }
+            if !hits.is_empty() {
                 drop(_guard);
+                return self.reject_calls(req, hits);
+            }
 
+            BudgetState::saturating_add(&class_counters.admitted_calls, 1);
+            BudgetState::saturating_add(&self.state.global_admitted_calls, 1);
+            drop(_guard);
+
+            return BudgetOutcome::Admitted(CallReservation::billed(
+                Arc::clone(&self.state),
+                req.traffic_class,
+                true,
+                true,
+            ));
+        }
+
+        // No `global.max_calls`: pure lock-free CAS path per traffic class.
+        match class_cap {
+            None => {
+                BudgetState::saturating_add(&class_counters.admitted_calls, 1);
+                BudgetState::saturating_add(&self.state.global_admitted_calls, 1);
                 BudgetOutcome::Admitted(CallReservation::billed(
                     Arc::clone(&self.state),
                     req.traffic_class,
@@ -1178,25 +1222,46 @@ impl BudgetManager {
                     true,
                 ))
             }
+            Some(c_cap) => {
+                if BudgetState::try_reserve_single(&class_counters.admitted_calls, c_cap) {
+                    BudgetState::saturating_add(&self.state.global_admitted_calls, 1);
+                    BudgetOutcome::Admitted(CallReservation::billed(
+                        Arc::clone(&self.state),
+                        req.traffic_class,
+                        true,
+                        true,
+                    ))
+                } else {
+                    hits.push(CapHit {
+                        scope: class_scope,
+                        dimension: BudgetDimension::Calls,
+                        exhaustion: class_limit.expect("cap exists").on_exhausted,
+                    });
+                    self.reject_calls(req, hits)
+                }
+            }
         }
     }
 
-    fn reject_call(&self, req: &BudgetCheckRequest<'_>, hit: CapHit) -> BudgetOutcome {
-        self.state
-            .record_breach(PolicyMode::Enforce, hit.scope, hit.dimension);
-        self.state
-            .class_counters(req.traffic_class)
-            .budget_rejected_calls
-            .fetch_add(1, Ordering::AcqRel);
+    fn reject_calls(&self, req: &BudgetCheckRequest<'_>, hits: &[CapHit]) -> BudgetOutcome {
+        let winner = select_highest_priority_hit(hits).expect("hits is non-empty");
+        self.state.record_breaches(PolicyMode::Enforce, hits);
+        BudgetState::saturating_add(
+            &self
+                .state
+                .class_counters(req.traffic_class)
+                .budget_rejected_calls,
+            1,
+        );
         self.state.retry_tracker.record_rejection(RetryKey::new(
             req.host,
             req.method.clone(),
             req.normalized_path,
         ));
         BudgetOutcome::Rejected(Decision::BudgetExceeded {
-            scope: hit.scope,
-            dimension: hit.dimension,
-            exhaustion: hit.exhaustion,
+            scope: winner.scope,
+            dimension: winner.dimension,
+            exhaustion: winner.exhaustion,
         })
     }
 }

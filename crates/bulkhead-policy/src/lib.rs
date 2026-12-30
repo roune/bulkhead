@@ -28,7 +28,7 @@ pub use safety::{
     CanonicalOrigin, canonicalize_request_host, is_loopback_host, is_loopback_ip, is_metadata_host,
     is_metadata_ip, parse_and_validate_origin, validate_and_canonicalize_policy_host,
     validate_env_pass, validate_inject_header, validate_ip_safety_floor,
-    validate_runtime_path_disjointness,
+    validate_runtime_path_disjointness, validate_runtime_sandbox_extra_path,
 };
 pub use schema::{
     AccountingConfig, AuditConfig, AuditFailureMode, BudgetLimitConfig, BudgetsConfig,

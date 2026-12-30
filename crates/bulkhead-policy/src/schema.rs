@@ -915,14 +915,15 @@ fn validate_credential(
         )));
     }
 
-    let (source_scheme, env_var_name) = match scheme_str {
+    let (canonical_source, source_scheme, env_var_name) = match scheme_str {
         "env" => {
             if !is_valid_env_var_name(target) {
                 return Err(PolicyError::InvalidConfig(format!(
                     "credentials.{slot}.source env variable '{target}' is invalid"
                 )));
             }
-            (CredentialSourceScheme::Env, Some(target.to_owned()))
+            let var_name = target.to_owned();
+            (raw.source, CredentialSourceScheme::Env, Some(var_name))
         }
         "keychain" => {
             if target.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -930,15 +931,26 @@ fn validate_credential(
                     "credentials.{slot}.source keychain target contains disallowed characters"
                 )));
             }
-            (CredentialSourceScheme::Keychain, None)
+            (raw.source, CredentialSourceScheme::Keychain, None)
         }
         "file" => {
-            if target.contains('\\') || target.split('/').any(|seg| seg == "." || seg == "..") {
+            if target.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
                 return Err(PolicyError::InvalidConfig(format!(
-                    "credentials.{slot}.source file path contains traversal or backslash"
+                    "credentials.{slot}.source file path contains whitespace or control characters"
                 )));
             }
-            (CredentialSourceScheme::File, None)
+            let field = format!("credentials.{slot}.source");
+            let lp = LexicalPath::parse(target, &field)?;
+            if lp.is_root_only() {
+                return Err(PolicyError::InvalidConfig(format!(
+                    "credentials.{slot}.source file path cannot be bare '/' or '~'"
+                )));
+            }
+            (
+                format!("file://{}", lp.canonical_string()),
+                CredentialSourceScheme::File,
+                None,
+            )
         }
         other => {
             return Err(PolicyError::InvalidConfig(format!(
@@ -962,7 +974,7 @@ fn validate_credential(
     };
 
     Ok(CredentialConfig {
-        source: raw.source,
+        source: canonical_source,
         source_scheme,
         env_var_name,
         inject_header,
@@ -1190,6 +1202,15 @@ fn validate_routes(
         // Validate methods & paths.
         let methods_raw = match (raw.transport, raw.match_rule.methods) {
             (TransportMode::Passthrough, None) => vec![HttpMethod::Connect],
+            (TransportMode::Passthrough, Some(m)) => {
+                if m.len() != 1 || m[0] != HttpMethod::Connect {
+                    return Err(PolicyError::InvalidConfig(format!(
+                        "route '{}': passthrough routes only support method CONNECT (uninspected TLS tunnel)",
+                        raw.id
+                    )));
+                }
+                m
+            }
             (_, Some(m)) if !m.is_empty() => m,
             _ => {
                 return Err(PolicyError::InvalidConfig(format!(
@@ -1213,6 +1234,15 @@ fn validate_routes(
 
         let paths_raw = match (raw.transport, raw.match_rule.paths) {
             (TransportMode::Passthrough, None) => vec!["/**".to_owned()],
+            (TransportMode::Passthrough, Some(p)) => {
+                if p.len() != 1 || p[0] != "/**" {
+                    return Err(PolicyError::InvalidConfig(format!(
+                        "route '{}': passthrough routes cannot filter L7 paths (omit paths or use ['/**'])",
+                        raw.id
+                    )));
+                }
+                p
+            }
             (_, Some(p)) if !p.is_empty() => p,
             _ => {
                 return Err(PolicyError::InvalidConfig(format!(
@@ -1493,7 +1523,8 @@ fn validate_telemetry(
                     "telemetry.otel_endpoint '{url}' contains disallowed path characters"
                 )));
             }
-            Some(format!("{}{}", origin.canonical, path_suffix))
+            let normalized_suffix = if path_suffix == "/" { "" } else { path_suffix };
+            Some(format!("{}{}", origin.canonical, normalized_suffix))
         }
         None => None,
     };
