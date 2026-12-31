@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/bulkhead-core",
+    "crates/bulkhead-broker",
     "crates/bulkhead-policy",
     "crates/bulkhead-watch",
     "crates/bulkhead-runtime",
@@ -24,6 +25,9 @@ tokio = { version = "1", default-features = false }
 secrecy = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

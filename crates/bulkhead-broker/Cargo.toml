@@ -1,0 +1,22 @@
+[package]
+name = "bulkhead-broker"
+description = "L7 reverse-proxy broker and passive LLM usage extraction for Bulkhead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+brotli-decompressor.workspace = true
+bulkhead-core = { path = "../bulkhead-core" }
+flate2.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+brotli.workspace = true
+
+[lints]
+workspace = true
