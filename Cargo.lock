@@ -188,6 +188,7 @@ name = "bulkhead-runtime"
 version = "0.1.0"
 dependencies = [
  "bulkhead-core",
+ "bulkhead-runtime",
  "libc",
  "nix",
  "nono",
