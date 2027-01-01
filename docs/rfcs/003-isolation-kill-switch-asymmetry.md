@@ -32,9 +32,9 @@ Phase 1 revocation (RFC-004) is independent of all this. A process that survives
 - **Survivors** are found by heartbeat. One same-group descendant and one `setsid()` descendant append to workspace files every 10 ms; a file that still grows between 100 ms and 300 ms after teardown counts as a survivor.
 - **Resident memory** is the sum of `ps` RSS over the process group, sampled once per run.
 
-The machine was in ordinary use: the 1-minute load average was between 9 and 10 during the run reported below. The whole set was run four times. The tables show the last run, which used the adapter as submitted; the earlier three used the same launch path and a slightly different teardown loop. Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
+The machine was in ordinary use: the 1-minute load average was between 9 and 10 during the run reported below. The whole set was run four times. The tables show the last run. The adapter's teardown loop was revised before that run; afterwards only the choice of guest address block and the order of terminal cleanup changed. Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
 
-The adversarial probes in Section 4 drove `msb` directly from scripts while the adapter was being designed. The conformance suite now automates the direct TCP, DNS, metadata-address, and `AF_UNIX` cases.
+The adversarial probes in Section 4 drove `msb` directly with the adapter's rules. They and the Linux probes in Section 5 were one-off scripts and are not in the repository. The conformance suite now automates the direct TCP, DNS (UDP and TCP), metadata-address, and `AF_UNIX` cases.
 
 ---
 
@@ -89,36 +89,37 @@ The guest's only interface ends in a user-space stack inside the VMM. The adapte
 | Attempt from the guest | Result |
 | :--- | :--- |
 | Proxy port through the gateway | Connected |
-| Another port on the gateway, with a host service listening | Refused |
+| Another port on the gateway, with a host service listening | Refused; on port 80, a local `403` instead |
 | `1.1.1.1` on 443 and on the proxy port | Refused |
 | IPv6 `2606:4700:4700::1111` | `ENETUNREACH` |
 | `169.254.169.254:80` | Refused |
 | UDP/53 and `getaddrinfo` | `NXDOMAIN` made by the VMM; 0 queries seen upstream (6 with DNS allowed, as a control) |
-| Unassigned address in the guest pool, port 80 | Local `403 network_policy_denied`; no packet leaves the host |
+| Unassigned address in the guest pool, port 80 | Local `403 network_policy_denied` |
+| TCP/53 to the gateway, `1.1.1.1`, or `169.254.169.254` | Accepted by the VMM, which answers `NXDOMAIN` |
 | ICMP, `vsock`, host `AF_UNIX` socket in the shared workspace | Timeout, `ENODEV`, refused |
 
 Two behaviors need care:
 
-- **The `host` destination group is wider than documented.** In `v0.8.7`, `allow@host` matches the gateway and also every address assigned to a host interface. With that rule alone, a guest reached a service bound to another host address on the same port. The adapter puts the guest in `10.212.0.0/14` and first denies the complement of that block, which leaves the gateway as the only address the allow rule can match. `spawn()` refuses to launch if a host interface has an address inside the block, since the rules could not exclude it.
-- **Some denied port-80 flows complete a handshake.** When no rule matches and the default denies, the VMM accepts the connection and answers 403 itself. An explicit deny is refused outright. Under the adapter's rules only unassigned addresses in the guest pool reach the default, but a probe run with a plain deny-by-default policy can report a leak that does not exist.
+- **The `host` destination group is wider than documented.** In `v0.8.7`, `allow@host` matches the gateway and also every address assigned to a host interface. With that rule alone, a guest reached a service bound to another host address on the same port. The adapter puts the guest in a private `/14` and first denies the complement of that block, which leaves the gateway as the only address the allow rule can match. The rules could not exclude a host address inside the block, so `spawn()` picks the first of three candidate blocks that contains none, and fails if there is none.
+- **Some denied flows complete a handshake.** When no rule matches a port-80 flow and the default denies it, the VMM accepts the connection and answers `403` itself. Under the adapter's rules that applies to the gateway and to unassigned addresses in the guest pool; an explicit deny is refused outright. TCP/53 to any address is always accepted by the VMM's DNS interceptor, which applies the DNS policy. In both cases the VMM does not dial the destination, so a probe that treats `connect()` as success will report a leak that does not exist.
 
 Denied flows never reach the broker, so they produce no audit event. This is also true of `nono`, where the kernel refuses the call.
 
 ### 4.3 Differences a caller can see
 
 - `RuntimeSpec::program` names a Linux executable in the image or under a mounted path. macOS binaries do not run.
-- Host paths appear at the same absolute path. Paths that would cover guest system directories are rejected.
+- Host paths appear at the same absolute path. Paths that would cover guest system directories are rejected, and so are paths containing `:`, `;`, or `,`, which `msb` cannot mount.
 - The guest's loopback is its own. Loopback proxy addresses on `proxy_port` in `env` and `secret_env` values are rewritten to `host.microsandbox.internal`. A broker that validates `Host` must accept that name.
 - The image must already be cached. `spawn()` never pulls. A digest reference is preferable to a tag.
 - A guest program killed by a signal is reported as exit code 255, and a guest that fails to boot as exit code 1 from `wait()`.
-- Each writable mount can grow by 4 GiB, `msb`'s default. Further writes fail with `ENOSPC`. Existing content is not counted. `msb`'s structured configuration offers no way to change this, and its string form is unsafe for paths containing `:`.
+- Each writable mount can grow by 4 GiB, `msb`'s default. Further writes fail with `ENOSPC`. Existing content is not counted. `msb`'s structured configuration has no field to change this.
 - Programs run as root in the guest, under `msb`'s `restricted` profile. Agents that refuse to run as root need an image-level user; this is not handled yet.
 
 ### 4.4 Limits
 
 - Only Apple silicon macOS and `msb` `0.8.x` from `0.8.7` are accepted. Anything else returns `Unsupported`, because the group and policy behavior above was read and probed on that release only.
 - The VMM, its network stack, and its file server join the trusted computing base. This RFC tested policy, not resistance to a VM escape.
-- `secret_env` is passed in a `0600` file, never in `argv`. `msb` copies it into its own sandbox record, which the adapter deletes on exit. SQLite does not overwrite the freed pages, so remnants stay in the database under the `0700` state directory. If Bulkhead itself is killed, the VM ends but the whole record and the session directory stay on disk. In both cases the values are placeholders and proxy credentials, not real upstream credentials. `NonoRuntime` leaves its session directory behind in the same case.
+- `secret_env` is passed in a `0600` file, never in `argv`. `msb` copies it into its own sandbox record, which the adapter deletes on exit. SQLite does not overwrite the freed pages, so remnants stay in the database under the `0700` state directory. If Bulkhead itself is killed, the VM ends but the whole record and the session directory stay on disk. In both cases the values are placeholders and proxy credentials, not real upstream credentials. `msb` also keeps the program's output in the sandbox's `logs/` directory until the record is deleted, so after such a crash anything the agent printed remains there too. `NonoRuntime` leaves its session directory behind in the same case.
 - Hosted CI has no Apple silicon runner with virtualization configured for this project, so the suite reports this adapter as skipped there. It has to be run locally before changing the adapter or the accepted `msb` version.
 
 ---
@@ -129,16 +130,16 @@ Denied flows never reach the broker, so they produce no audit event. This is als
 
 `NonoRuntime` requires Landlock ABI V4 (kernel 6.7) and fails closed below it. Landlock restricts files and TCP ports, a static seccomp filter refuses UDP and raw sockets, and a seccomp notifier restricts destinations to loopback and refuses `AF_UNIX` connections.
 
-CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw UDP/53, `getaddrinfo`, an ungranted `AF_UNIX` listener, and the `systemd-resolved`, `nscd`, and D-Bus sockets. On the CI runner the `systemd-resolved` and D-Bus sockets accepted connections from outside the sandbox and refused them inside; `nscd` was not running.
+CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw DNS over UDP and TCP, `getaddrinfo`, `AF_UNIX` listeners inside and outside the workspace, and the `systemd-resolved`, `nscd`, and D-Bus sockets. On the CI runner the `systemd-resolved` and D-Bus sockets accepted connections from outside the sandbox and refused them inside; `nscd` was not running.
 
 Two gaps remain:
 
 - **Teardown.** The adapter signals a process group, so `setsid()` escapes it as on macOS. The suite asserts this, so a future fix has to update the expectation.
 - **Destination check.** The notifier reads the socket address from the caller's memory and then lets the system call continue. Another thread can change the address in between, which exposes two things:
   - An external host listening on the session's proxy port. Landlock still restricts the port for `connect()`; whether it also covers a TCP Fast Open `sendto()` was not tested.
-  - Host pathname `AF_UNIX` sockets. The notifier does not check the socket's own domain, so a program can present a loopback address for an `AF_UNIX` socket and then swap in a path. Landlock ABI V6 scopes abstract sockets only. Winning this race reaches `systemd-resolved`, which is a DNS channel, or D-Bus.
+  - Host pathname `AF_UNIX` sockets. The notifier does not check the socket's own domain, so a program can present a loopback address for an `AF_UNIX` socket and then swap in a path. Landlock ABI V6 scopes abstract sockets only. Winning this race reaches any host pathname socket the user can open. `systemd-resolved` is a DNS channel. The user's D-Bus and systemd instance, a container engine socket, or `ssh-agent` can amount to leaving the sandbox.
 
-  The `AF_UNIX` swap was reproduced on the guest kernel with a minimal notifier and a forced ordering. It was not attempted against `NonoRuntime`, and how often the race can be won was not measured.
+  The `AF_UNIX` swap was reproduced once on the guest kernel, with a minimal notifier, a forced ordering, and a test socket. It was not attempted against `NonoRuntime` or the services named above, and how often the race can be won was not measured.
 
 ### 5.2 Teardown: `cgroup.kill`
 
@@ -235,7 +236,7 @@ The issue refers to a shared `redteam/` suite. That directory does not exist yet
 
 ## 7. Follow-Up
 
-1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace, hidden host sockets. Until then, consider refusing `socket(AF_UNIX)` in `NonoRuntime` on Linux, which closes the DNS half of the race.
+1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace, hidden host sockets. Until then, consider refusing `socket(AF_UNIX)` in `NonoRuntime` on Linux, which closes the `AF_UNIX` half of the race.
 2. At the next start, remove what a killed Bulkhead leaves behind: session directories and `msb` records. `msb`'s per-sandbox lock files also accumulate in normal use.
 3. Support a non-root guest user for agents that refuse to run as root.
 4. Have the broker accept `host.microsandbox.internal:<port>` when it validates `Host`.

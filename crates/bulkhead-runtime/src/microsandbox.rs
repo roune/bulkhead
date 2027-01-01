@@ -59,8 +59,16 @@ pub const GUEST_PROXY_HOST: &str = "host.microsandbox.internal";
 /// `msb` release line whose process model and policy semantics RFC-003 verified.
 const SUPPORTED_MSB: (u32, u32, u32) = (0, 8, 7);
 
-/// Guest address pool. A `/14` holds one `/30` for each 16-bit `msb` slot.
-const GUEST_POOL: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 212, 0, 0), 14);
+/// Candidate guest address pools. The first one that contains no host interface
+/// address is used.
+const GUEST_POOLS: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(10, 180, 0, 0),
+    Ipv4Addr::new(10, 236, 0, 0),
+    Ipv4Addr::new(172, 24, 0, 0),
+];
+
+/// A `/14` holds one `/30` for each 16-bit `msb` slot.
+const GUEST_POOL_PREFIX: u8 = 14;
 
 const GUEST_ROOT: &str = "/bulkhead";
 const GUEST_HOME: &str = "/bulkhead/home";
@@ -203,12 +211,7 @@ impl MicrosandboxRuntime {
             }
         }
 
-        if let Some(ip) = host_ipv4_addresses()?.into_iter().find(in_guest_pool) {
-            return Err(RuntimeError::LaunchFailed(format!(
-                "host address {ip} lies inside the guest pool {}/{}, where egress rules cannot exclude it",
-                GUEST_POOL.0, GUEST_POOL.1
-            )));
-        }
+        let pool = choose_guest_pool(&host_ipv4_addresses()?)?;
 
         // 3. Write the launch configuration to a private per-session directory.
         //    `secret_env` travels in this 0600 file and never in `argv`.
@@ -231,8 +234,8 @@ impl MicrosandboxRuntime {
             cmd.args(["--mkdir", dir]);
         }
         cmd.args(["--net-default", "deny", "--net-ipv4-pool"]);
-        cmd.arg(format!("{}/{}", GUEST_POOL.0, GUEST_POOL.1));
-        cmd.args(["--net-rule", &network_rules(spec.proxy_port)]);
+        cmd.arg(format!("{pool}/{GUEST_POOL_PREFIX}"));
+        cmd.args(["--net-rule", &network_rules(pool, spec.proxy_port)]);
 
         // Registered before the spawn so no SIGCHLD can be missed.
         let sigchld = signal(SignalKind::child())
@@ -245,9 +248,10 @@ impl MicrosandboxRuntime {
         };
         cmd.stdin(Stdio::from(clone_slave()?));
         if spec.interactive {
-            // The default detach key (Ctrl-]) would end the leader while the
-            // guest keeps running; replace it with an untypable sequence.
-            cmd.args(["--tty", "--detach-keys", &["ctrl-@"; 16].join(",")]);
+            // The default detach key (Ctrl-]) ends the leader, and with it the
+            // session. Replace it with a sequence that neither typing nor a held
+            // key produces.
+            cmd.args(["--tty", "--detach-keys", &["ctrl-@,ctrl-]"; 8].join(",")]);
             cmd.stdout(Stdio::from(clone_slave()?));
             cmd.stderr(Stdio::from(clone_slave()?));
         } else {
@@ -526,11 +530,10 @@ fn locate_libkrunfw(exe: &Path) -> Result<PathBuf, RuntimeError> {
 /// host interface, so `allow@host` alone would also expose a service bound to,
 /// say, the LAN address on `proxy_port`. Denying everything outside the guest
 /// pool first leaves the gateway as the only address the allow rule can match,
-/// provided no host interface has an address in the pool (checked at spawn).
-fn network_rules(proxy_port: u16) -> String {
-    let (pool, prefix) = GUEST_POOL;
+/// which holds because [`choose_guest_pool`] avoids host interface addresses.
+fn network_rules(pool: Ipv4Addr, proxy_port: u16) -> String {
     let mut rules = String::from("deny@[::/0]");
-    for len in 1..=prefix {
+    for len in 1..=GUEST_POOL_PREFIX {
         let bit = 1u32 << (32 - len);
         let sibling = (u32::from(pool) ^ bit) & !(bit - 1);
         rules.push_str(&format!(",deny@{}/{len}", Ipv4Addr::from(sibling)));
@@ -539,8 +542,19 @@ fn network_rules(proxy_port: u16) -> String {
     rules
 }
 
-fn in_guest_pool(ip: &Ipv4Addr) -> bool {
-    (u32::from(*ip) ^ u32::from(GUEST_POOL.0)) >> (32 - GUEST_POOL.1) == 0
+fn pool_contains(pool: Ipv4Addr, ip: Ipv4Addr) -> bool {
+    (u32::from(ip) ^ u32::from(pool)) >> (32 - GUEST_POOL_PREFIX) == 0
+}
+
+fn choose_guest_pool(host_addresses: &[Ipv4Addr]) -> Result<Ipv4Addr, RuntimeError> {
+    GUEST_POOLS
+        .into_iter()
+        .find(|pool| !host_addresses.iter().any(|ip| pool_contains(*pool, *ip)))
+        .ok_or_else(|| {
+            RuntimeError::LaunchFailed(format!(
+                "every guest address pool ({GUEST_POOLS:?}, /{GUEST_POOL_PREFIX}) contains a host interface address"
+            ))
+        })
 }
 
 /// Lists the IPv4 addresses assigned to host interfaces.
@@ -576,8 +590,7 @@ fn host_ipv4_addresses() -> Result<Vec<Ipv4Addr>, RuntimeError> {
 /// Host path exposed at the same absolute path in the guest.
 ///
 /// `msb` lets each writable mount grow by 4 GiB before guest writes fail with
-/// `ENOSPC`. Its structured mount entries cannot change that limit, and its
-/// `SOURCE:DEST:OPTIONS` strings would let a path containing `:` add options.
+/// `ENOSPC`. Its structured mount entries have no field for that limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
     bind: PathBuf,
@@ -643,6 +656,12 @@ fn plan_mounts(
 }
 
 fn check_guest_target(target: &Path) -> Result<(), RuntimeError> {
+    if path_str(target)?.contains([':', ';', ',']) {
+        return Err(RuntimeError::InvalidSpec(format!(
+            "msb cannot mount path '{}', which contains ':', ';', or ','",
+            target.display()
+        )));
+    }
     match GUEST_RESERVED
         .iter()
         .find(|reserved| paths_overlap(target, Path::new(reserved)))
@@ -837,7 +856,8 @@ impl SandboxHandle for MicrosandboxHandle {
         Some(self.pid)
     }
 
-    /// Kills the VM and returns once its process group no longer exists.
+    /// Kills the VM and returns once its process group no longer exists. The
+    /// sandbox record is deleted afterwards, before `wait()` returns.
     fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
         Box::pin(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -903,13 +923,13 @@ fn spawn_vm_actor(mut vm: VmSession, mut sigchld: Signals) -> MicrosandboxHandle
         while let Ok(reply) = kill_rx.try_recv() {
             kill_replies.push(reply);
         }
-        for reply in kill_replies {
-            let _ = reply.send(contained.clone());
-        }
-
         drop(vm.headless_tether.take());
+        // Restores the host terminal, so it is usable once `kill()` returns.
         if let Some(mut proxy) = vm.pty_proxy.take() {
             let _ = tokio::task::spawn_blocking(move || proxy.shutdown()).await;
+        }
+        for reply in kill_replies {
+            let _ = reply.send(contained.clone());
         }
         remove_sandbox_record(&vm.tool, &vm.name, &vm.cli_home).await;
         drop(vm.session_guard);
@@ -972,7 +992,7 @@ async fn remove_sandbox_record(tool: &MsbTool, name: &str, cli_home: &Path) {
         outcome => tracing::warn!(
             sandbox = %name,
             ?outcome,
-            "failed to remove microsandbox record; it still holds the session environment"
+            "could not remove microsandbox record; if one exists, it holds the session environment"
         ),
     }
 }
@@ -1040,7 +1060,13 @@ mod tests {
 
     #[test]
     fn network_rules_deny_exactly_the_complement_of_the_guest_pool() {
-        let rules = network_rules(18080);
+        for pool in GUEST_POOLS {
+            check_network_rules(pool);
+        }
+    }
+
+    fn check_network_rules(pool: Ipv4Addr) {
+        let rules = network_rules(pool, 18080);
         assert!(rules.starts_with("deny@[::/0],"));
         assert!(rules.ends_with(",allow@host:tcp:18080"));
         assert_eq!(rules.matches("allow@").count(), 1);
@@ -1051,35 +1077,43 @@ mod tests {
                 .iter()
                 .any(|&(net, len)| (u32::from(ip) ^ net) >> (32 - len) == 0)
         };
+        let first = u32::from(pool);
+        let last = first + (1 << (32 - GUEST_POOL_PREFIX)) - 1;
         for outside in [
-            [0, 0, 0, 0],
-            [10, 0, 0, 1],
-            [10, 211, 255, 255],
-            [10, 216, 0, 0],
-            [127, 0, 0, 1],
-            [169, 254, 169, 254],
-            [192, 168, 1, 1],
-            [255, 255, 255, 255],
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::from(first - 1),
+            Ipv4Addr::from(last + 1),
         ] {
-            assert!(covers(outside.into()), "{outside:?} is not denied");
+            assert!(covers(outside), "{outside} is not denied");
+            assert!(!pool_contains(pool, outside));
         }
-        for inside in [[10, 212, 0, 1], [10, 215, 255, 254]] {
-            assert!(
-                in_guest_pool(&inside.into()),
-                "{inside:?} is outside the pool"
-            );
-            assert!(!covers(inside.into()), "{inside:?} is denied");
+        for inside in [Ipv4Addr::from(first), Ipv4Addr::from(last)] {
+            assert!(!covers(inside), "{inside} is denied");
+            assert!(pool_contains(pool, inside));
         }
         // Disjoint blocks whose sizes add up to everything but the pool.
         let total: u64 = denied.iter().map(|&(_, len)| 1u64 << (32 - len)).sum();
-        assert_eq!(total, (1u64 << 32) - (1u64 << (32 - GUEST_POOL.1)));
+        assert_eq!(total, (1u64 << 32) - (1u64 << (32 - GUEST_POOL_PREFIX)));
     }
 
     #[test]
     fn lists_host_interface_addresses() {
         let found = host_ipv4_addresses().unwrap();
         assert!(found.contains(&Ipv4Addr::LOCALHOST), "{found:?}");
-        assert!(!in_guest_pool(&Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn guest_pool_avoids_host_addresses() {
+        let [first, second, third] = GUEST_POOLS;
+        assert_eq!(choose_guest_pool(&[]).unwrap(), first);
+        let taken = [first, second, third].map(|pool| Ipv4Addr::from(u32::from(pool) + 7));
+        assert_eq!(choose_guest_pool(&taken[..1]).unwrap(), second);
+        assert_eq!(choose_guest_pool(&taken[..2]).unwrap(), third);
+        assert!(choose_guest_pool(&taken).is_err());
     }
 
     #[test]
@@ -1154,7 +1188,15 @@ mod tests {
 
     #[test]
     fn mounts_may_not_shadow_guest_system_paths() {
-        for bad in ["/", "/usr", "/usr/local/share", "/etc/ssl", "/bulkhead/x"] {
+        for bad in [
+            "/",
+            "/usr",
+            "/usr/local/share",
+            "/etc/ssl",
+            "/bulkhead/x",
+            "/w/a:b",
+            "/w/a,b",
+        ] {
             assert!(
                 matches!(
                     check_guest_target(Path::new(bad)),

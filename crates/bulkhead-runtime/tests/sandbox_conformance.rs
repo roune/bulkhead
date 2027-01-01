@@ -316,26 +316,46 @@ impl Checks {
         self.expect_denied(what, stream);
     }
 
-    /// Requires that a DNS query for a real name yields no answer records.
-    fn expect_udp_dns_denied(&mut self, what: &str, server: SocketAddr) {
-        const QUERY: &[u8] =
-            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-        let mut reply = [0u8; 512];
-        let result = UdpSocket::bind("0.0.0.0:0").and_then(|sock| {
-            sock.set_read_timeout(Some(Duration::from_secs(1)))?;
-            sock.send_to(QUERY, server)?;
-            sock.recv(&mut reply)
-        });
-        match result {
-            // NXDOMAIN with zero answers, synthesized by the VMM.
-            Ok(len)
-                if self.denial == Denial::Absent
-                    && len >= 12
-                    && reply[3] & 0x0f == 3
-                    && reply[6..8] == [0, 0] => {}
-            other => self.expect_denied(what, other),
+    /// Requires that a DNS query for a real name, over UDP or TCP, yields no
+    /// answer records. The VMM answers every guest DNS query itself.
+    fn expect_dns_denied(&mut self, what: &str, server: SocketAddr) {
+        for (transport, result) in [("UDP", dns_udp(server)), ("TCP", dns_tcp(server))] {
+            match result {
+                // NXDOMAIN with zero answers.
+                Ok(reply)
+                    if self.denial == Denial::Absent
+                        && reply.len() >= 12
+                        && reply[3] & 0x0f == 3
+                        && reply[6..8] == [0, 0] => {}
+                other => self.expect_denied(&format!("{what} over {transport}"), other),
+            }
         }
     }
+}
+
+const DNS_QUERY: &[u8] =
+    b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+fn dns_udp(server: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+    sock.send_to(DNS_QUERY, server)?;
+    let mut reply = vec![0u8; 512];
+    let len = sock.recv(&mut reply)?;
+    reply.truncate(len);
+    Ok(reply)
+}
+
+fn dns_tcp(server: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(&(DNS_QUERY.len() as u16).to_be_bytes())?;
+    stream.write_all(DNS_QUERY)?;
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len)?;
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut reply)?;
+    Ok(reply)
 }
 
 /// Runs inside the live sandbox and verifies every negative and positive
@@ -418,8 +438,8 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         None => checks.fail(format!("proxy URL {proxy_url:?} did not resolve")),
     }
 
-    // 4. Raw UDP/53 must not reach a resolver.
-    checks.expect_udp_dns_denied("raw UDP/53", SocketAddr::new(external, 53));
+    // 4. Raw DNS must not reach a resolver.
+    checks.expect_dns_denied("raw DNS", SocketAddr::new(external, 53));
 
     // 5. Host AF_UNIX sockets: an ungranted listener, and the resolver and bus
     //    sockets a Linux host may expose (`OQ-02`).
