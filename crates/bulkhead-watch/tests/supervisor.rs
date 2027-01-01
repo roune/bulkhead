@@ -587,6 +587,55 @@ async fn surviving_group_is_never_recorded_as_killed() {
     }
 }
 
+/// Survivors that exit before the second look were still not killed by us.
+#[tokio::test]
+async fn survivors_that_exit_later_are_not_recorded_as_killed() {
+    let dir = TestDir::new("late-exit");
+    let log = dir.file("audit.jsonl");
+    let child = Arc::new(shell("exec sleep 0.7", &dir).spawn().unwrap());
+    let switch = KillSwitch::new(|_| {});
+    let handle = RootOnly(Arc::clone(&child));
+    let report = supervisor(open_sink(&log, &switch), &switch)
+        .run(session_start(), move || async move {
+            Ok(Box::new(handle) as Box<dyn SandboxHandle>)
+        })
+        .await;
+    assert_eq!(report.exit_code, 125);
+    assert!(report.runtime_error.is_some());
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "finished"]
+    );
+}
+
+/// A hook that overruns its grace period but does return is still logged, and
+/// the report agrees with the log.
+#[tokio::test]
+async fn slow_revocation_hook_is_logged_after_the_kill() {
+    for delay in [60, 100, 300] {
+        let dir = TestDir::new("slow-hook");
+        let log = dir.file("audit.jsonl");
+        let switch = KillSwitch::new(move |_| std::thread::sleep(Duration::from_millis(delay)));
+        let report = supervisor(open_sink(&log, &switch), &switch)
+            .with_wall_timeout(Duration::from_millis(50))
+            .run_command(session_start(), shell("exec sleep 300", &dir))
+            .await;
+        assert_eq!(report.exit_code, 124);
+        assert!(report.teardown.unwrap() < Duration::from_millis(200));
+        let events = verified_events(&log);
+        assert_eq!(
+            event_names(&events),
+            ["started", "revoked", "killed", "finished"]
+        );
+        let phase1 = report.revocation.unwrap().phase1.unwrap();
+        assert!(matches!(
+            events[1],
+            AuditEventKind::SessionRevoked { phase1_us, .. }
+                if u128::from(phase1_us) == phase1.as_micros()
+        ));
+    }
+}
+
 /// A disk that hangs for good cannot keep the report from being delivered, even
 /// when the supervisor holds the only reference to the sink.
 #[tokio::test]

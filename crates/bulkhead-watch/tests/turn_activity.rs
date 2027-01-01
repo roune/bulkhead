@@ -258,6 +258,21 @@ async fn grace_period_boundary_is_inclusive() {
     f.finish().await;
 }
 
+/// Under 30 s in nanoseconds but exactly 30 s as logged. `Fixture::finish`
+/// checks that the live total agrees with the replay.
+#[tokio::test]
+async fn grace_period_is_measured_on_the_logged_timeline() {
+    let f = Fixture::new(TurnMode::Interactive);
+    f.activity.on_human_submit();
+    let span = f.open(RequestActivity::INFERENCE);
+    f.clock.advance(Duration::from_micros(1_000_900));
+    drop(span);
+    f.clock.advance(Duration::from_micros(29_999_600));
+    let done = f.finish().await;
+    assert_eq!(done.autonomous_wall_ms, 1_000);
+    assert_eq!(done.human_idle_ms, 30_000);
+}
+
 #[tokio::test]
 async fn exit_while_waiting_for_human_stays_idle() {
     let f = Fixture::new(TurnMode::Interactive);

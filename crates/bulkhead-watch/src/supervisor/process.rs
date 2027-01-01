@@ -61,8 +61,9 @@ impl From<RuntimeError> for LaunchError {
 
 /// Command to run as the leader of its own process group.
 ///
-/// Starts with an empty environment and a null stdin, so host secrets and the
-/// controlling terminal are passed on only if the caller adds them.
+/// Starts with an empty environment and a null stdin. Stdout and stderr are
+/// inherited unless redirected, and the child stays in the caller's terminal
+/// session, so blocking access to `/dev/tty` is up to the sandbox.
 #[derive(Debug)]
 pub struct ChildCommand {
     command: Command,
@@ -324,16 +325,30 @@ fn proc_group_has_live_members(pgid: Pid) -> bool {
         let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
             return false;
         };
-        // `pid (comm) state ppid pgrp ...`; `comm` may itself contain `)`.
-        let stat = String::from_utf8_lossy(&stat);
-        let Some((_, fields)) = stat.rsplit_once(") ") else {
-            return false;
-        };
-        let mut fields = fields.split(' ');
-        let state = fields.next();
-        let group = fields.nth(1);
-        group == Some(pgid.as_str()) && !matches!(state, Some("Z" | "X"))
+        stat_is_live_member(&String::from_utf8_lossy(&stat), &pgid)
     })
+}
+
+/// Parses `/proc/<pid>/stat`: `pid (comm) state ppid pgrp ... num_threads ...`.
+#[cfg(any(target_os = "linux", test))]
+fn stat_is_live_member(stat: &str, pgid: &str) -> bool {
+    // `comm` is chosen by the process and may itself contain `) `.
+    let Some((_, fields)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let fields: Vec<&str> = fields.split(' ').collect();
+    if fields.get(2) != Some(&pgid) {
+        return false;
+    }
+    match fields[0] {
+        "X" => false,
+        // A process whose main thread has exited shows `Z` while its other
+        // threads keep running.
+        "Z" => fields
+            .get(17)
+            .is_none_or(|threads| *threads != "1" && *threads != "0"),
+        _ => true,
+    }
 }
 
 fn ignore_gone(result: Result<(), Errno>) -> Result<(), Errno> {
@@ -448,6 +463,35 @@ mod tests {
             handle.wait().await,
             Err(RuntimeError::TerminationFailed(_))
         ));
+    }
+
+    #[test]
+    fn stat_distinguishes_dead_processes_from_exited_main_threads() {
+        let stat = |comm: &str, state: &str, pgid: u32, threads: u32| {
+            format!("7 ({comm}) {state} 1 {pgid} 42 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 99")
+        };
+        for (line, live) in [
+            (stat("sleep", "S", 42, 1), true),
+            (stat("sleep", "Z", 42, 1), false),
+            (stat("sleep", "X", 42, 0), false),
+            (stat("worker", "Z", 42, 2), true),
+            (stat("a) Z 1 9", "R", 42, 1), true),
+            (stat("sleep", "S", 43, 1), false),
+        ] {
+            assert_eq!(stat_is_live_member(&line, "42"), live, "{line}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_stat_has_the_expected_layout() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        // Threads come and go while tests run, so only check plausibility.
+        assert!(status.contains("Threads:"));
+        assert!(fields[17].parse::<u32>().unwrap() >= 2);
+        assert!(stat_is_live_member(&stat, fields[2]));
     }
 
     #[tokio::test]

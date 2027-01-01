@@ -57,6 +57,10 @@ const AUDIT_DEADLINE: Duration = Duration::from_secs(5);
 /// Longest a dropped supervising future blocks while the tree is torn down.
 const ABORT_WAIT: Duration = Duration::from_millis(250);
 
+/// Longest the closing records wait for a revocation hook that overran
+/// [`PHASE1_GRACE`]. The tree is already dead by then.
+const LATE_HOOK_DEADLINE: Duration = Duration::from_secs(1);
+
 /// Interval between audit sink health checks. This backs up
 /// [`KillSwitch::audit_fault_hook`], which reacts immediately.
 const HEALTH_POLL: Duration = Duration::from_millis(25);
@@ -96,9 +100,13 @@ pub struct SupervisionReport {
     pub exit_code: i32,
     /// Exit status of the root process, if it was launched and reaped.
     pub sandbox_exit: Option<SandboxExit>,
-    /// Phase 1 outcome, if the session was revoked. A trigger that arrives
-    /// after the final record was submitted is too late to change the outcome
-    /// and is visible only through [`KillSwitch::revocation`].
+    /// Phase 1 outcome, if the session was revoked. If `phase1` is `None`, the
+    /// hook panicked or had not returned about a second after the kill, and
+    /// the log has no `SessionRevoked`.
+    ///
+    /// A trigger that arrives after the outcome was decided, just before the
+    /// final record is queued, is visible only through
+    /// [`KillSwitch::revocation`].
     pub revocation: Option<Revocation>,
     /// Duration of Phase 2: first kill until the tree was gone.
     pub phase2: Option<Duration>,
@@ -189,6 +197,10 @@ impl Supervisor {
     /// An adapter's exit status is not taken as proof that the tree is gone. If
     /// [`SandboxHandle::pid`] still names a populated process group, the run
     /// ends as [`TerminationReason::RuntimeError`] with no `ProcessKilled`.
+    ///
+    /// Nothing stops other holders of the sink from logging after the final
+    /// `SessionFinished` record. When an agent exits by itself, requests still
+    /// in flight in the broker can do so.
     ///
     /// Dropping the returned future cancels the session: it is revoked, killed,
     /// and audited like any other. The drop blocks until that is done, for at
@@ -285,6 +297,7 @@ impl Supervisor {
             sandbox_exit: None,
             phase2: None,
             teardown: None,
+            logged_phase1: None,
         };
 
         session
@@ -326,7 +339,10 @@ impl Supervisor {
             Some(None) => None,
             Some(Some(Ok(exit))) => {
                 session.sandbox_exit = Some(exit);
-                Some(group_gone(handle).await)
+                let gone = group_gone(handle).await;
+                // Kept even if the survivors exit later: they were not killed.
+                session.runtime_error = gone.clone().err();
+                Some(gone)
             }
             Some(Some(Err(err))) => Some(Err(err)),
             None => Some(Err(adapter_panicked())),
@@ -397,6 +413,8 @@ struct Session<'a> {
     sandbox_exit: Option<SandboxExit>,
     phase2: Option<Duration>,
     teardown: Option<Duration>,
+    /// Phase 1 duration as submitted in `SessionRevoked`.
+    logged_phase1: Option<Duration>,
 }
 
 impl Session<'_> {
@@ -459,8 +477,11 @@ impl Session<'_> {
             let revocation = self.sup.kill_switch.revocation();
             return self.report(TerminationReason::AuditFailClosed, None, revocation);
         }
-        // Re-read a known cause, since its hook may have finished meanwhile.
-        let revocation = cause.and_then(|_| self.sup.kill_switch.revocation());
+        // Report Phase 1 exactly as logged, even if the hook returned since.
+        let revocation = cause.map(|cause| Revocation {
+            phase1: self.logged_phase1,
+            ..cause
+        });
         self.report(reason, exit, revocation)
     }
 
@@ -503,13 +524,15 @@ impl Session<'_> {
             };
             match gone {
                 Ok(()) => {
-                    killed = true;
+                    killed = self.runtime_error.is_none();
                     self.phase2 = Some(phase2_start.elapsed());
                     self.teardown = switch
                         .revocation()
                         .map(|revocation| revocation.triggered_at.elapsed());
                 }
-                Err(err) => self.runtime_error = Some(err),
+                Err(err) => {
+                    self.runtime_error.get_or_insert(err);
+                }
             }
         }
         // Stop the session clock here: audit waits below are not agent time.
@@ -520,6 +543,7 @@ impl Session<'_> {
             self.note_audit(result.unwrap_or_else(|_| Err(audit_timeout())));
         }
         if !recorded {
+            let _ = timeout(LATE_HOOK_DEADLINE, switch.phase1_done()).await;
             if let Some(event) = self.revoked_event() {
                 self.record(event.kind).await;
             }
@@ -534,8 +558,9 @@ impl Session<'_> {
     }
 
     /// `SessionRevoked`, once the hook has returned normally.
-    fn revoked_event(&self) -> Option<AuditEvent> {
+    fn revoked_event(&mut self) -> Option<AuditEvent> {
         let revocation = self.sup.kill_switch.revocation()?;
+        self.logged_phase1 = revocation.phase1;
         Some(self.sup.event(AuditEventKind::SessionRevoked {
             reason: revocation.reason,
             phase1_us: as_us(revocation.phase1?),

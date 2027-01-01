@@ -481,10 +481,12 @@ impl TurnActivity {
             return TurnActivityState::AgentActiveTool;
         }
         let in_grace = self.config.mode == TurnMode::Headless
-            || state
-                .gap
-                .grace_from
-                .is_some_and(|from| state.now.saturating_sub(from) < self.config.idle_turn_timeout);
+            || state.gap.grace_from.is_some_and(
+                |from| // On the logged millisecond timeline, or a replay could put the
+                // whole gap on the other side of the boundary.
+                as_ms(state.now).saturating_sub(as_ms(from))
+                    < as_ms(self.config.idle_turn_timeout),
+            );
         if in_grace {
             TurnActivityState::AgentActiveLocalGrace
         } else {
