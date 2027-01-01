@@ -753,7 +753,10 @@ async fn run_all_conformance_tests() -> Result<(), String> {
         test_isolation(adapter)
             .await
             .map_err(context("isolation"))?;
-        test_kill(adapter).await.map_err(context("kill"))?;
+        test_kill(adapter, false).await.map_err(context("kill"))?;
+        test_kill(adapter, true)
+            .await
+            .map_err(context("interactive kill"))?;
         test_interactive_pty(adapter)
             .await
             .map_err(context("interactive"))?;
@@ -903,12 +906,13 @@ async fn test_isolation(adapter: &Adapter) -> Result<(), String> {
 
 /// Kills a sandbox holding a same-group child and a `setsid()` child, and
 /// checks which of their heartbeats stop.
-async fn test_kill(adapter: &Adapter) -> Result<(), String> {
+async fn test_kill(adapter: &Adapter, interactive: bool) -> Result<(), String> {
     let dirs = Dirs::new()?;
-    let spec = adapter.spec(
+    let mut spec = adapter.spec(
         &dirs,
         vec![PROBE_TREE_FLAG.to_owned(), path_arg(&dirs.workspace())],
     )?;
+    spec.interactive = interactive;
     let handle = adapter.spawn(spec).await?;
 
     let grouped = dirs.workspace().join("grouped.beat");

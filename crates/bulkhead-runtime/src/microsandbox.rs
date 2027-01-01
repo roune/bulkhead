@@ -93,6 +93,10 @@ const MAX_STATE_DIR_BYTES: usize = 53;
 /// Deadline for the process group to disappear after `SIGKILL`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long to wait for the PTY proxy to flush its last output. Its output
+/// thread blocks for as long as the host's stdout is not being read.
+const PTY_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Deadline for short-lived `msb` control commands.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -181,10 +185,11 @@ impl MicrosandboxRuntime {
                 "proxy_port must be non-zero (1..=65535)".to_owned(),
             ));
         }
-        if spec.proxy_port == 53 {
-            return Err(RuntimeError::InvalidSpec(
-                "proxy_port 53 would open the guest DNS gateway".to_owned(),
-            ));
+        if matches!(spec.proxy_port, 53 | 853) {
+            return Err(RuntimeError::InvalidSpec(format!(
+                "msb reserves port {} for its DNS handling; it cannot be the proxy_port",
+                spec.proxy_port
+            )));
         }
         validate_program_name(&spec.program)?;
         if let Some(idx) = spec.args.iter().position(|arg| arg.contains('\0')) {
@@ -924,9 +929,11 @@ fn spawn_vm_actor(mut vm: VmSession, mut sigchld: Signals) -> MicrosandboxHandle
             kill_replies.push(reply);
         }
         drop(vm.headless_tether.take());
-        // Restores the host terminal, so it is usable once `kill()` returns.
+        // Restores the host terminal, so it is usable once `kill()` returns. That
+        // happens before the proxy joins its threads, which may be blocked.
         if let Some(mut proxy) = vm.pty_proxy.take() {
-            let _ = tokio::task::spawn_blocking(move || proxy.shutdown()).await;
+            let shutdown = tokio::task::spawn_blocking(move || proxy.shutdown());
+            let _ = tokio::time::timeout(PTY_SHUTDOWN_TIMEOUT, shutdown).await;
         }
         for reply in kill_replies {
             let _ = reply.send(contained.clone());
@@ -1255,9 +1262,10 @@ mod tests {
             msb_exe: Some(PathBuf::from("/nonexistent/msb")),
             ..MicrosandboxRuntimeConfig::new("alpine:3.23")
         });
-        let edits: [fn(&mut RuntimeSpec); 5] = [
+        let edits: [fn(&mut RuntimeSpec); 6] = [
             |spec| spec.proxy_port = 0,
             |spec| spec.proxy_port = 53,
+            |spec| spec.proxy_port = 853,
             |spec| spec.program = String::new(),
             |spec| spec.args = vec!["a\0b".to_owned()],
             |spec| spec.extra_reads = vec![PathBuf::from("/etc")],

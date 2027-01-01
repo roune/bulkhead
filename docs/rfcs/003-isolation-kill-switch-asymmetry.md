@@ -32,7 +32,7 @@ Phase 1 revocation (RFC-004) is independent of all this. A process that survives
 - **Survivors** are found by heartbeat. One same-group descendant and one `setsid()` descendant append to workspace files every 10 ms; a file that still grows between 100 ms and 300 ms after teardown counts as a survivor.
 - **Resident memory** is the sum of `ps` RSS over the process group, sampled once per run.
 
-The machine was in ordinary use: the 1-minute load average was between 9 and 10 during the run reported below. The whole set was run four times. The tables show the last run. The adapter's teardown loop was revised before that run; afterwards only the choice of guest address block and the order of terminal cleanup changed. Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
+The machine was in ordinary use: the 1-minute load average was between 9 and 10 during the run reported below. The whole set was run four times. The tables show the last run. The adapter's teardown loop was revised before that run; later changes affect the choice of guest address block, input validation, and interactive terminal handling, none of which is on the measured path except the address-block lookup. Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
 
 The adversarial probes in Section 4 drove `msb` directly with the adapter's rules. They and the Linux probes in Section 5 were one-off scripts and are not in the repository. The conformance suite now automates the direct TCP, DNS (UDP and TCP), metadata-address, and `AF_UNIX` cases.
 
@@ -241,4 +241,5 @@ The issue refers to a shared `redteam/` suite. That directory does not exist yet
 3. Support a non-root guest user for agents that refuse to run as root.
 4. Have the broker accept `host.microsandbox.internal:<port>` when it validates `Host`.
 5. Report the `host` group behavior in 4.2 to the `microsandbox` project, and ask for a quota field in its structured mounts.
-6. In CI, build rustdoc with the `microsandbox` feature and check the library with default features. The workflow file was outside this change's scope.
+6. Make the PTY output thread in `pty.rs` interruptible. While the host's stdout is not being read, it blocks. `MicrosandboxRuntime` stops waiting for it after 200 ms and reports `TerminationFailed`, because the exiting `msb` processes cannot release their terminal. `NonoRuntime` sends its signal first but then waits without a limit, so its `kill()` and `wait()` can hang in that state.
+7. In CI, build rustdoc with the `microsandbox` feature and check the library with default features. The workflow file was outside this change's scope.
