@@ -11,6 +11,9 @@
 //!
 //! Steps 1 and 2 are time-bounded. A stuck hook or disk delays Phase 2 by at
 //! most [`PHASE1_GRACE`] + [`AUDIT_GRACE`]; it never prevents it.
+//!
+//! Each session runs on its own thread, so this sequence also completes when
+//! the caller drops the supervising future or shuts its async runtime down.
 
 pub mod cgroup;
 pub mod kill_switch;
@@ -19,7 +22,7 @@ pub mod process;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use bulkhead_core::{
@@ -27,6 +30,7 @@ use bulkhead_core::{
     RevocationReason, RunId, RuntimeError, SandboxExit, SandboxHandle, SessionId,
     TerminationReason,
 };
+use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until, timeout};
 
 use crate::audit::utc_timestamp_ms;
@@ -44,6 +48,9 @@ pub const AUDIT_GRACE: Duration = Duration::from_millis(75);
 
 /// Bound on audit writes that no longer hold up containment.
 const AUDIT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Longest a dropped supervising future blocks while the tree is torn down.
+const ABORT_WAIT: Duration = Duration::from_millis(250);
 
 /// Interval between audit sink health checks. This backs up
 /// [`KillSwitch::audit_fault_hook`], which reacts immediately.
@@ -81,7 +88,9 @@ pub struct SupervisionReport {
     pub exit_code: i32,
     /// Exit status of the root process, if it was launched and reaped.
     pub sandbox_exit: Option<SandboxExit>,
-    /// Phase 1 outcome, if the session was revoked.
+    /// Phase 1 outcome, if the session was revoked. A trigger that arrives
+    /// after the final record was submitted is too late to change the outcome
+    /// and is visible only through [`KillSwitch::revocation`].
     pub revocation: Option<Revocation>,
     /// Duration of Phase 2: first kill until the tree was gone.
     pub phase2: Option<Duration>,
@@ -165,10 +174,78 @@ impl Supervisor {
     /// `launch` is called only after the genesis record is on disk, and not at
     /// all if the session was already revoked. It is never cancelled by a kill,
     /// because abandoning a half-launched sandbox could orphan it, so it must
-    /// bound its own run time.
+    /// bound its own run time. It runs on the session's own thread and async
+    /// runtime, as do any tasks it spawns.
     ///
-    /// Dropping the returned future revokes the session, then kills the tree.
+    /// Dropping the returned future cancels the session: it is revoked, killed,
+    /// and audited like any other. The drop blocks until that is done, for at
+    /// most 250 ms, after which teardown carries on in the background.
     pub async fn run<F, Fut>(self, start: SessionStart, launch: F) -> SupervisionReport
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Box<dyn SandboxHandle>, LaunchError>>,
+    {
+        let (report_tx, report_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = mpsc::channel::<()>();
+        let sup = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bulkhead-supervisor".to_owned())
+            .spawn(move || {
+                // Dropped last, also on panic, which releases a waiting guard.
+                let _finished = finished_tx;
+                let report = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        let report = runtime.block_on(sup.run_session(start, launch));
+                        runtime.shutdown_background();
+                        report
+                    }
+                    Err(err) => sup.internal_failure(TerminationReason::ConfigError, &err),
+                };
+                let _ = report_tx.send(report);
+            });
+        if let Err(err) = spawned {
+            return self.internal_failure(TerminationReason::ConfigError, &err);
+        }
+
+        let guard = AbortGuard {
+            sup: &self,
+            finished: finished_rx,
+            armed: true,
+        };
+        let report = report_rx.await;
+        guard.disarm();
+        report.unwrap_or_else(|_| {
+            // `launch` or a sandbox adapter panicked.
+            self.trigger_detached(RevocationReason::RuntimeError);
+            self.internal_failure(TerminationReason::RuntimeError, &"supervisor panicked")
+        })
+    }
+
+    /// Report for a supervisor that could not run, or did not survive.
+    fn internal_failure(
+        &self,
+        reason: TerminationReason,
+        detail: &dyn std::fmt::Display,
+    ) -> SupervisionReport {
+        SupervisionReport {
+            termination_reason: reason,
+            exit_code: reason.exit_code(None),
+            sandbox_exit: None,
+            revocation: self.kill_switch.revocation(),
+            phase2: None,
+            teardown: None,
+            activity: self.activity.finish(),
+            audit_error: None,
+            runtime_error: Some(RuntimeError::LaunchFailed(format!(
+                "session supervisor failed: {detail}"
+            ))),
+        }
+    }
+
+    async fn run_session<F, Fut>(self, start: SessionStart, launch: F) -> SupervisionReport
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Box<dyn SandboxHandle>, LaunchError>>,
@@ -194,7 +271,8 @@ impl Supervisor {
             })
             .await;
         if session.audit_error.is_some() {
-            return session.report(TerminationReason::ConfigError, None);
+            let revocation = self.kill_switch.revocation();
+            return session.report(TerminationReason::ConfigError, None, revocation);
         }
 
         if self.kill_switch.revocation().is_some() {
@@ -204,21 +282,10 @@ impl Supervisor {
         let deadline = self
             .wall_timeout
             .and_then(|limit| tokio::time::Instant::now().checked_add(limit));
-        let launched = {
-            let launching = pin!(launch());
-            // Declared after the launch future so that it drops first.
-            let guard = AbortGuard::new(&self);
-            let launched = launching.await;
-            guard.disarm();
-            launched
-        };
-        let handle = match launched {
+        let handle = match launch().await {
             Ok(handle) => handle,
             Err(failure) => return session.conclude_unlaunched(failure).await,
         };
-        // Declared after `handle`: on cancellation Phase 1 runs before the
-        // handle's drop kills the tree.
-        let guard = AbortGuard::new(&self);
 
         match self.watch(handle.as_ref(), deadline).await {
             Some(Ok(exit)) => session.sandbox_exit = Some(exit),
@@ -229,9 +296,7 @@ impl Supervisor {
             }
             None => {}
         }
-        let report = session.conclude(Some(handle.as_ref())).await;
-        guard.disarm();
-        report
+        session.conclude(Some(handle.as_ref())).await
     }
 
     /// Waits for the sandbox to exit by itself (`Some`) or for the kill switch
@@ -310,13 +375,15 @@ impl Session<'_> {
             self.revoke_on_audit_failure().await;
         }
         // Checked again because the broker can still trip on the agent's last
-        // requests after the agent itself has exited.
-        if self.sup.kill_switch.revocation().is_some() {
+        // requests after the agent itself has exited. This is the cutoff: a
+        // later cause no longer changes the outcome.
+        let cause = self.sup.kill_switch.revocation();
+        if cause.is_some() {
             self.tear_down(handle).await;
             self.close_activity().await;
         }
-        let (reason, exit) = self.classify();
-        self.finish(reason, exit).await
+        let (reason, exit) = self.classify(cause);
+        self.finish(reason, exit, cause).await
     }
 
     async fn conclude_unlaunched(mut self, failure: LaunchError) -> SupervisionReport {
@@ -334,27 +401,33 @@ impl Session<'_> {
         };
         self.runtime_error = Some(failure.error);
         self.close_activity().await;
-        self.finish(reason, failure.exit_code).await
+        self.finish(reason, failure.exit_code, None).await
     }
 
+    /// Writes the final record. `cause` is the revocation that `reason` was
+    /// derived from, if any.
     async fn finish(
         mut self,
-        mut reason: TerminationReason,
-        mut exit: Option<i32>,
+        reason: TerminationReason,
+        exit: Option<i32>,
+        cause: Option<Revocation>,
     ) -> SupervisionReport {
         self.record(AuditEventKind::SessionFinished {
             termination_reason: reason,
             exit_code: reason.exit_code(exit),
         })
         .await;
-        // A session whose last record is missing is not a clean one. A kill
-        // cause already is the stronger signal, so it is kept.
-        if self.audit_error.is_some() && self.sup.kill_switch.revocation().is_none() {
+        // A session with missing records is not a clean one. A kill cause
+        // already is the stronger signal, so it is kept. The live switch cannot
+        // decide this: a wired sink has triggered it by now.
+        if self.audit_error.is_some() && cause.is_none() {
             self.revoke_on_audit_failure().await;
-            reason = TerminationReason::AuditFailClosed;
-            exit = None;
+            let revocation = self.sup.kill_switch.revocation();
+            return self.report(TerminationReason::AuditFailClosed, None, revocation);
         }
-        self.report(reason, exit)
+        // Re-read a known cause, since its hook may have finished meanwhile.
+        let revocation = cause.and_then(|_| self.sup.kill_switch.revocation());
+        self.report(reason, exit, revocation)
     }
 
     /// Runs the audit barrier and Phase 2. Phase 1 has already been triggered.
@@ -391,6 +464,8 @@ impl Session<'_> {
                 Err(err) => self.runtime_error = Some(err),
             }
         }
+        // Stop the session clock here: audit waits below are not agent time.
+        self.sup.activity.finish();
 
         if let Some(write) = barrier {
             let result = timeout(AUDIT_DEADLINE, write).await;
@@ -452,12 +527,12 @@ impl Session<'_> {
     }
 
     /// Maps the session's end to a termination reason and agent exit code.
-    fn classify(&self) -> (TerminationReason, Option<i32>) {
+    fn classify(&self, cause: Option<Revocation>) -> (TerminationReason, Option<i32>) {
         // An unconfirmed kill outranks its cause, which `SessionRevoked` keeps.
         if self.runtime_error.is_some() {
             return (TerminationReason::RuntimeError, None);
         }
-        if let Some(revocation) = self.sup.kill_switch.revocation() {
+        if let Some(revocation) = cause {
             return match revocation.reason {
                 RevocationReason::Tripwire(_) => (TerminationReason::TripwireKilled, None),
                 RevocationReason::BudgetHardStop => (TerminationReason::BudgetExceeded, None),
@@ -475,12 +550,17 @@ impl Session<'_> {
             .map_or((TerminationReason::RuntimeError, None), classify_exit)
     }
 
-    fn report(self, reason: TerminationReason, exit: Option<i32>) -> SupervisionReport {
+    fn report(
+        self,
+        reason: TerminationReason,
+        exit: Option<i32>,
+        revocation: Option<Revocation>,
+    ) -> SupervisionReport {
         SupervisionReport {
             termination_reason: reason,
             exit_code: reason.exit_code(exit),
             sandbox_exit: self.sandbox_exit,
-            revocation: self.sup.kill_switch.revocation(),
+            revocation,
             phase2: self.phase2,
             teardown: self.teardown,
             activity: self.sup.activity.finish(),
@@ -538,17 +618,15 @@ async fn kill_until_gone(handle: &dyn SandboxHandle) -> Result<SandboxExit, Runt
     }
 }
 
-/// Revokes the session if the supervising future is dropped mid-run.
+/// Cancels the session if the supervising future is dropped while it runs.
 struct AbortGuard<'a> {
     sup: &'a Supervisor,
+    /// Disconnects when the session thread ends.
+    finished: mpsc::Receiver<()>,
     armed: bool,
 }
 
-impl<'a> AbortGuard<'a> {
-    const fn new(sup: &'a Supervisor) -> Self {
-        Self { sup, armed: true }
-    }
-
+impl AbortGuard<'_> {
     fn disarm(mut self) {
         self.armed = false;
     }
@@ -556,22 +634,11 @@ impl<'a> AbortGuard<'a> {
 
 impl Drop for AbortGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed
-            || !self
-                .sup
-                .kill_switch
-                .trigger(RevocationReason::OperatorCancel)
-        {
-            return;
-        }
-        // Nothing can be awaited here; a reserved slot still gets the record
-        // queued ahead of the kill.
-        let phase1 = self.sup.kill_switch.revocation().and_then(|r| r.phase1);
-        if let (Some(phase1), Ok(permit)) = (phase1, self.sup.sink.reserve()) {
-            permit.commit(self.sup.event(AuditEventKind::SessionRevoked {
-                reason: RevocationReason::OperatorCancel,
-                phase1_us: as_us(phase1),
-            }));
+        if self.armed {
+            self.sup.trigger_detached(RevocationReason::OperatorCancel);
+            // Callers often exit right after dropping the future, which would
+            // end the session thread before it has killed anything.
+            let _ = self.finished.recv_timeout(ABORT_WAIT);
         }
     }
 }

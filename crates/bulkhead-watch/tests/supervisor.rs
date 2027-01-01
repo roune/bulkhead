@@ -5,16 +5,17 @@
 mod common;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bulkhead_core::{
-    AuditEventKind, AuditSink, RevocationReason, RuntimeError, SandboxHandle, TerminationReason,
-    TripwireKind,
+    AuditEventKind, AuditSink, BoxFuture, RevocationReason, RuntimeError, SandboxExit,
+    SandboxHandle, TerminationReason, TripwireKind,
 };
 use bulkhead_watch::{
-    AuditSinkConfig, ChildCommand, JsonlAuditSink, KillSwitch, LaunchError, SupervisionReport,
+    AuditSinkConfig, ChildCommand, JsonlAuditSink, KillSwitch, LaunchError, SupervisedChild,
+    SupervisionReport,
 };
 use common::{
     HookedBackend, TestDir, event_names, is_alive, open_sink, parse_events, read_pid,
@@ -316,31 +317,169 @@ async fn audit_fault_mid_run_kills_the_session() {
     }
 }
 
-/// A run whose final record cannot be written is not reported as completed.
+/// A run whose final record cannot be written is not reported as completed,
+/// whether or not the sink has already triggered the switch itself.
 #[tokio::test]
 async fn lost_final_record_fails_closed() {
-    let dir = TestDir::new("final");
-    let (sink, _) = hooked_sink(None, |last| {
-        if last.contains("session_finished") {
-            Err(io::Error::other("ENOSPC"))
-        } else {
-            Ok(())
+    for wired in [true, false] {
+        for script in ["exit 0", "exit 7"] {
+            let dir = TestDir::new("final");
+            let switch = KillSwitch::new(|_| {});
+            let (sink, _) = hooked_sink(wired.then_some(&switch), |last| {
+                if last.contains("session_finished") {
+                    return Err(io::Error::other("ENOSPC"));
+                }
+                Ok(())
+            });
+            let report = supervisor(sink, &switch)
+                .run_command(session_start(), shell(script, &dir))
+                .await;
+            assert_eq!(
+                (report.termination_reason, report.exit_code),
+                (TerminationReason::AuditFailClosed, 121),
+                "wired={wired} {script}"
+            );
+            assert_eq!(
+                report.revocation.unwrap().reason,
+                RevocationReason::AuditFailed
+            );
         }
-    });
-    let calls = Arc::new(AtomicUsize::new(0));
-    let hook_calls = Arc::clone(&calls);
-    let switch = KillSwitch::new(move |_| {
-        hook_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A trigger during the final write changes neither the log nor the report.
+#[tokio::test]
+async fn trigger_during_the_final_record_is_too_late() {
+    let dir = TestDir::new("late");
+    let switch = KillSwitch::new(|_| {});
+    let late = switch.clone();
+    let (sink, log) = hooked_sink(None, move |last| {
+        if last.contains("session_finished") {
+            late.trigger(RevocationReason::Tripwire(TripwireKind::DeniedBurst));
+        }
+        Ok(())
     });
     let report = supervisor(sink, &switch)
         .run_command(session_start(), shell("exit 0", &dir))
         .await;
-    assert_eq!(
-        report.termination_reason,
-        TerminationReason::AuditFailClosed
-    );
-    assert_eq!(report.exit_code, 121);
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.revocation, None);
     assert!(switch.revocation().is_some());
+    assert_eq!(
+        event_names(&parse_events(&log.lock().unwrap())),
+        ["started", "finished"]
+    );
+}
+
+/// Sandbox that, unlike `SupervisedChild`, does nothing when dropped.
+struct LeakyHandle(Arc<SupervisedChild>);
+
+impl SandboxHandle for LeakyHandle {
+    fn pid(&self) -> Option<u32> {
+        self.0.pid()
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        self.0.kill()
+    }
+
+    fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
+        self.0.wait()
+    }
+}
+
+/// Dropping the run never leaves the sandbox behind: not if its handle ignores
+/// being dropped, not if the hook hangs, and not if it is still launching.
+#[tokio::test]
+async fn dropped_run_kills_the_sandbox() {
+    let quick: fn(RevocationReason) = |_| {};
+    let hang: fn(RevocationReason) = |_| std::thread::sleep(Duration::from_secs(3_600));
+    for (hook, launch_delay) in [
+        (quick, Duration::ZERO),
+        (hang, Duration::ZERO),
+        (quick, Duration::from_millis(100)),
+    ] {
+        let dir = TestDir::new("dropped");
+        let log = dir.file("audit.jsonl");
+        let switch = KillSwitch::new(hook);
+        let child = shell(r#"echo $$ > "$1/agent"; exec sleep 300"#, &dir);
+        // Held here so that dropping the handle cannot be what kills it.
+        let keep = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&keep);
+        let run = tokio::spawn(supervisor(open_sink(&log, &switch), &switch).run(
+            session_start(),
+            move || async move {
+                let child = Arc::new(child.spawn()?);
+                *kept.lock().unwrap() = Some(Arc::clone(&child));
+                tokio::time::sleep(launch_delay).await;
+                Ok(Box::new(LeakyHandle(child)) as Box<dyn SandboxHandle>)
+            },
+        ));
+        let agent = dir.file("agent");
+        let pid = tokio::task::spawn_blocking(move || read_pid(&agent))
+            .await
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert!(!is_alive(pid), "agent outlived the dropped run");
+        drop(keep);
+    }
+}
+
+/// A tripwire that already fired is audited even if the run is then dropped.
+#[tokio::test]
+async fn dropped_run_still_audits_an_earlier_tripwire() {
+    let dir = TestDir::new("drop-audit");
+    let log = dir.file("audit.jsonl");
+    let switch = KillSwitch::new(|_| {});
+    let run = tokio::spawn(supervisor(open_sink(&log, &switch), &switch).run_command(
+        session_start(),
+        shell(r#"echo $$ > "$1/agent"; exec sleep 300"#, &dir),
+    ));
+    let agent = dir.file("agent");
+    tokio::task::spawn_blocking(move || read_pid(&agent))
+        .await
+        .unwrap();
+    switch.trigger(RevocationReason::Tripwire(TripwireKind::MetadataSsrf));
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    let events = verified_events(&log);
+    assert_eq!(
+        event_names(&events),
+        ["started", "revoked", "killed", "finished"]
+    );
+    assert_eq!(finished(&events), (TerminationReason::TripwireKilled, 123));
+}
+
+/// Shutting the caller's async runtime down goes through the same teardown.
+#[test]
+fn runtime_shutdown_tears_the_session_down() {
+    let dir = TestDir::new("shutdown");
+    let log = dir.file("audit.jsonl");
+    let switch = KillSwitch::new(|_| {});
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.spawn(supervisor(open_sink(&log, &switch), &switch).run_command(
+        session_start(),
+        shell(r#"echo $$ > "$1/agent"; exec sleep 300"#, &dir),
+    ));
+    let pid = read_pid(&dir.file("agent"));
+    drop(runtime);
+    assert!(!is_alive(pid));
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "killed", "finished"]
+    );
+}
+
+#[tokio::test]
+async fn panicking_launch_is_a_runtime_error() {
+    let dir = TestDir::new("launch-panic");
+    let switch = KillSwitch::new(|_| {});
+    let report = supervisor(open_sink(&dir.file("audit.jsonl"), &switch), &switch)
+        .run(session_start(), || async { panic!("adapter bug") })
+        .await;
+    assert_eq!(report.exit_code, 125);
+    assert!(report.runtime_error.is_some());
 }
 
 /// A stalled disk delays Phase 2 by a bounded amount and loses no record.

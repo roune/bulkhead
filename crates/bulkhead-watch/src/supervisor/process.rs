@@ -178,9 +178,18 @@ impl Shared {
         let group = ignore_gone(kill_process_group(self.pid, Signal::KILL));
         // The leader can move itself into a child's group, so target it too.
         let leader = ignore_gone(kill_process(self.pid, Signal::KILL));
+        // macOS answers `EPERM` for a group of zombies. If the leader is one,
+        // the reaper is about to take over and will report any survivors.
+        let exited = matches!(
+            waitid(
+                WaitId::Pid(self.pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+            ),
+            Ok(Some(_))
+        );
         drop(leader_exited);
 
-        if cgroup.is_ok() && group.is_ok() && leader.is_ok() {
+        if exited || cgroup.is_ok() && group.is_ok() && leader.is_ok() {
             return Ok(());
         }
         Err(RuntimeError::TerminationFailed(format!(
@@ -281,6 +290,8 @@ fn group_has_live_members(pgid: Pid) -> bool {
     {
         proc_group_has_live_members(pgid)
     }
+    // macOS cannot tell those zombies from members owned by another user: both
+    // give `EPERM`. Report survivors rather than claim an unproven kill.
     #[cfg(not(target_os = "linux"))]
     {
         true

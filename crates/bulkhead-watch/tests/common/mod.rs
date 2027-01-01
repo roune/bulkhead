@@ -172,6 +172,22 @@ pub fn is_alive(pid: i32) -> bool {
     }
 }
 
+/// Counts non-zombie members of a process group, independently of the crate.
+pub fn live_group_members(pgid: i32) -> usize {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .output()
+        .expect("run ps");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().split_once(char::is_whitespace))
+        .filter(|(group, stat)| {
+            group.parse() == Ok(pgid) && !stat.trim_start().starts_with(['Z', 'X'])
+        })
+        .count()
+}
+
 /// In-memory audit backend with a hook that runs before each disk barrier and
 /// can stall it or fail it.
 pub struct HookedBackend<F> {

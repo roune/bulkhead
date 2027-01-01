@@ -240,7 +240,8 @@ struct State {
 /// In interactive mode every transition is written to the audit sink in
 /// order. Opening a turn fails if its transition cannot be queued. Turn ends
 /// and human submits cannot be refused, so they wait in a small in-memory queue
-/// that blocks new turns until it drains. Headless sessions emit no
+/// that blocks new turns until it drains. Opening a turn can take two audit
+/// slots at once, so the sink needs a capacity of at least 2. Headless sessions emit no
 /// transitions: their autonomous time is the wall clock.
 pub struct TurnActivity {
     config: TurnActivityConfig,

@@ -11,8 +11,8 @@ use std::time::Duration;
 use bulkhead_core::{AuditEventKind, RevocationReason, TerminationReason, TripwireKind};
 use bulkhead_watch::{AuditSinkConfig, JsonlAuditSink, KillSwitch};
 use common::{
-    HookedBackend, TestDir, event_names, is_alive, open_sink, parse_events, read_pid,
-    session_start, shell, supervisor, verified_events, wait_for,
+    HookedBackend, TestDir, event_names, is_alive, live_group_members, open_sink, parse_events,
+    read_pid, session_start, shell, supervisor, verified_events,
 };
 
 const TRIPWIRE: RevocationReason = RevocationReason::Tripwire(TripwireKind::PlaceholderExfil);
@@ -173,6 +173,10 @@ wait
 
     let report = run.await.unwrap();
     assert_eq!(report.exit_code, 123);
+    // Covers a child forked just before the shell died, which never made it
+    // into the file.
+    let group = read_pid(&dir.file("agent"));
+    assert_eq!(live_group_members(group), 0, "process group not empty");
     let pids = std::fs::read_to_string(dir.file("pids")).unwrap();
     let survivors: Vec<i32> = pids
         .lines()
@@ -224,14 +228,13 @@ async fn cancelled_supervisor_revokes_then_kills() {
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
 
+    // The drop itself waits for the teardown.
     assert!(revoked_while_alive.load(Ordering::SeqCst));
-    wait_for("tree to die", || tree.iter().all(|&pid| !is_alive(pid)));
-    let mut log = Vec::new();
-    wait_for("revocation record", || {
-        log = std::fs::read(dir.file("audit.jsonl")).unwrap();
-        log.ends_with(b"\n") && log.iter().filter(|&&b| b == b'\n').count() == 2
-    });
-    assert_eq!(event_names(&parse_events(&log)), ["started", "revoked"]);
+    assert_eq!(tree.map(is_alive), [false; 3]);
+    assert_eq!(
+        event_names(&verified_events(&dir.file("audit.jsonl"))),
+        ["started", "revoked", "killed", "finished"]
+    );
 }
 
 /// With a cgroup, even a descendant that leaves the process group dies.
