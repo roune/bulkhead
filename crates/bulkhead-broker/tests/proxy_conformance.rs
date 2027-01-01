@@ -407,6 +407,46 @@ async fn a_failed_start_releases_credentials_already_vended() {
     assert_eq!(provider.released.load(Ordering::SeqCst), 1);
 }
 
+/// An upstream honouring `TRACE` echoes the injected secret to the sandbox.
+#[tokio::test]
+async fn methods_that_reflect_or_tunnel_are_never_forwarded() {
+    let upstream = Upstream::echo_ok().await;
+    for mode in ["enforce", "audit"] {
+        // Even a policy that lists the methods does not get them.
+        let toml = policy(
+            &format!("http://{}", upstream.addr),
+            &format!("mode = \"{mode}\""),
+        );
+        let permissive = toml.replace(
+            r#"methods = ["GET", "POST"], paths = ["/v1/messages"]"#,
+            r#"methods = ["GET", "POST", "TRACE", "CONNECT"], paths = ["/v1/messages"]"#,
+        );
+        assert_ne!(toml, permissive);
+        for toml in [&toml, &permissive] {
+            let session = Session::start(toml).await;
+            for method in ["TRACE", "trace", "CONNECT"] {
+                let mut tcp = TcpStream::connect(session.proxy.local_addr())
+                    .await
+                    .unwrap();
+                let request = format!(
+                    "{method} /llm/v1/messages HTTP/1.1\r\nhost: {}\r\nx-api-key: {}\r\n\
+                     connection: close\r\n\r\n",
+                    session.proxy.local_addr(),
+                    session.placeholder("llm")
+                );
+                tcp.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                tcp.read_to_end(&mut response).await.unwrap();
+                let response = String::from_utf8_lossy(&response).into_owned();
+                assert!(response.starts_with("HTTP/1.1 4"), "{method}: {response}");
+                assert!(!response.contains(SECRET));
+            }
+            session.finish().await;
+        }
+    }
+    assert_eq!(upstream.hits(), 0);
+}
+
 // -- Tripwires --------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -511,6 +551,65 @@ async fn misplaced_placeholders_kill_the_session_before_any_upstream_hit() {
         }
     }
     assert!(!upstream.saw("bk_ph_v1_"));
+}
+
+/// Resumes a stalled backend on drop, so a failing test cannot hang.
+struct Unstall(Arc<AtomicBool>);
+
+impl Drop for Unstall {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RFC-004 §2 invariant 4: Phase 1 never waits for the disk. While the
+/// tripwire's record is stuck, siblings are already cut and vended credentials
+/// already released; only the caller's diagnostic waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tripwire_revokes_before_its_record_is_durable() {
+    let (upstream, ticks) = ticking_upstream().await;
+    let stalled = Arc::new(AtomicBool::new(false));
+    let backend = FaultyBackend {
+        armed: Arc::default(),
+        stalled: Arc::clone(&stalled),
+    };
+    let sink = JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(16)).unwrap();
+    let provider = Arc::new(VendingProvider::default());
+    let toml = policy(&format!("http://{}", upstream.addr), "");
+    let mut config = config(lease(), &toml, &sink);
+    config.providers = vec![Arc::clone(&provider) as _];
+    let proxy = ReverseProxy::start(config).await.unwrap();
+
+    let _unstall = Unstall(Arc::clone(&stalled));
+    let mut sibling = Client::connect(proxy.local_addr()).await;
+    let request = Request::get("/open/stream");
+    let mut stream = sibling.send(request, "").await.unwrap().into_body();
+    ticks.send("tick").unwrap();
+    stream.frame().await.unwrap().unwrap();
+
+    stalled.store(true, Ordering::SeqCst);
+    let slot = bulkhead_core::CredentialSlot::parse("llm").unwrap();
+    let placeholder = proxy.lease().placeholder(&slot).unwrap();
+    let mut caller = Client::connect(proxy.local_addr()).await;
+    let request = Request::get("/open/x").header("x-leak", placeholder.expose());
+    let diagnostic = tokio::spawn(async move { caller.send(request, "").await });
+
+    let end = tokio::time::timeout(Duration::from_secs(2), stream.frame())
+        .await
+        .expect("sibling must be cut while the record is pending");
+    assert!(end.is_none_or(|f| f.is_err()));
+    assert!(proxy.lease().is_revoked());
+    eventually("credentials are released", || {
+        provider.released.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!diagnostic.is_finished(), "the 403 waits for its event id");
+
+    stalled.store(false, Ordering::SeqCst);
+    let response = diagnostic.await.unwrap().unwrap();
+    assert_eq!(response.status(), 403);
+    assert_ne!(header(&response, "x-bulkhead-event-id"), "<absent>");
+    proxy.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -901,6 +1000,71 @@ async fn one_byte_chunks_are_reassembled_exactly() {
     let response = client.send(Request::post("/open/x"), body).await.unwrap();
     let echoed = response.into_body().collect().await.unwrap().to_bytes();
     assert!(echoed == payload);
+    session.finish().await;
+}
+
+/// Sends the head and first byte of a large upload, then stalls.
+async fn stalled_upload(session: &Session, declared: usize) -> TcpStream {
+    let addr = session.proxy.local_addr();
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let head =
+        format!("POST /open/u HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {declared}\r\n\r\n.");
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp
+}
+
+#[tokio::test]
+async fn uploads_beyond_the_buffer_pool_wait_their_turn() {
+    let upstream = Upstream::echo_ok().await;
+    let toml = format!(
+        "{}\n[accounting]\nmax_buffered_scan_bytes = {}\n",
+        policy(&format!("http://{}", upstream.addr), ""),
+        16 * KIB * KIB
+    );
+    let session = Session::start(&toml).await;
+    // The pool is 64 MiB: three 16 MiB windows fit, the fourth has to wait.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(stalled_upload(&session, 32 * KIB * KIB).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = session.client().await;
+    let mut small = tokio::spawn(async move {
+        let response = client.send(Request::post("/open/x"), "small").await;
+        response.unwrap().status().as_u16()
+    });
+    let wait = Duration::from_millis(150);
+    assert!(
+        tokio::time::timeout(wait, &mut small).await.is_err(),
+        "admitted past the pool"
+    );
+    drop(held);
+    let status = tokio::time::timeout(Duration::from_secs(5), small).await;
+    assert_eq!(status.unwrap().unwrap(), 200);
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn connections_beyond_the_limit_wait_their_turn() {
+    let upstream = Upstream::echo_ok().await;
+    let toml = policy(&format!("http://{}", upstream.addr), "");
+    let session = Session::start_with(&toml, |c| c.limits.max_connections = 1).await;
+    let mut first = session.client().await;
+    text(first.send(Request::get("/open/a"), "").await.unwrap()).await;
+    let mut second = session.client().await;
+    let mut waiting = tokio::spawn(async move {
+        let response = second.send(Request::get("/open/b"), "").await;
+        response.unwrap().status().as_u16()
+    });
+    let wait = Duration::from_millis(150);
+    assert!(
+        tokio::time::timeout(wait, &mut waiting).await.is_err(),
+        "served past the limit"
+    );
+    assert_eq!(upstream.hits(), 1);
+    drop(first);
+    let status = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    assert_eq!(status.unwrap().unwrap(), 200);
     session.finish().await;
 }
 

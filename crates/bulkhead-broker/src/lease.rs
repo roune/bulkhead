@@ -8,7 +8,9 @@
 //!    socket accepted concurrently can never register after the drain;
 //! 2. passes through the write gate, after which no gated socket (downstream or
 //!    upstream) can complete another `write(2)`;
-//! 3. drops the credential table, zeroizing every real secret and placeholder;
+//! 3. drops the credential table, zeroizing every real secret it holds (the
+//!    canary automaton keeps its own copy of the placeholders, which are
+//!    worthless outside the session);
 //! 4. cancels `stream_token`, waking every stream, dial, and pooled connection;
 //! 5. cancels the drained per-connection tokens, closing their sockets.
 //!
@@ -578,6 +580,75 @@ mod tests {
         assert!(sibling.token().is_cancelled());
         assert!(!caller.token().is_cancelled());
         assert_eq!(lease.refused_writes(), 2);
+    }
+
+    /// A write that passed the `revoked` check just before it was set must finish
+    /// before `revoke_now` returns, or its bytes would be post-revocation ones.
+    #[test]
+    fn revocation_waits_for_a_write_already_in_flight() {
+        use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+
+        struct SlowWriter {
+            entered: Sender<()>,
+            resume: Receiver<()>,
+        }
+
+        impl AsyncWrite for SlowWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.entered.send(()).unwrap();
+                self.resume.recv().unwrap();
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let lease = lease();
+        let (entered_tx, entered) = channel();
+        let (resume, resume_rx) = channel();
+        let mut io = GatedIo::upstream(
+            SlowWriter {
+                entered: entered_tx,
+                resume: resume_rx,
+            },
+            lease.clone(),
+        );
+        let writer = std::thread::spawn(move || {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            Pin::new(&mut io).poll_write(&mut cx, b"x").is_ready()
+        });
+        entered.recv().unwrap();
+
+        let (returned_tx, returned) = channel();
+        let revoker = {
+            let lease = lease.clone();
+            std::thread::spawn(move || {
+                lease.revoke_now(RevocationReason::OperatorCancel);
+                returned_tx.send(()).unwrap();
+            })
+        };
+        while !lease.is_revoked() {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            returned.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout),
+            "revoke_now returned while a write was in flight"
+        );
+        resume.send(()).unwrap();
+        returned.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(writer.join().unwrap());
+        revoker.join().unwrap();
     }
 
     #[tokio::test]

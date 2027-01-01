@@ -5,7 +5,8 @@
 //! consume it with [`RequestRecord::commit_block`]; every other path, including
 //! a future or body dropped by revocation or client disconnect, commits from
 //! `Drop`. If the upstream finishes responding before the upload ends, the record
-//! passes to the upload through [`RequestFlags`] and commits when that ends. No request that passed Stage 2 can therefore go unrecorded.
+//! passes to the upload through [`RequestFlags`] and commits when that ends. No
+//! request that passed Stage 2 can therefore go unrecorded.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};

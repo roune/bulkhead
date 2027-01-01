@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bulkhead_core::{
-    AuditError, Decision, DecisionReason, ExhaustionMode, PolicyEngine, RevocationReason,
-    SessionState, TrafficClass, TripwireKind, UsageFormat,
+    AuditError, Decision, DecisionReason, ExhaustionMode, HttpMethod, PolicyEngine,
+    RevocationReason, SessionState, TrafficClass, TripwireKind, UsageFormat,
 };
 use bulkhead_policy::{BudgetCheckRequest, BudgetOutcome, CallReservation, LargeBodyAction};
 use http::request::Parts;
@@ -408,14 +408,29 @@ impl Exchange<'_> {
             policy_denied_calls: shared.metrics.policy_denied_total(),
             budget_rejected_calls: shared.metrics.budget_rejected_total(&shared.budgets),
         };
-        shared
+        let verdict = shared
             .policy
             .evaluate(&self.canonical.meta, &state)
             .unwrap_or_else(|_| Decision::Deny {
                 rule_id: "policy.evaluation".to_owned(),
                 reason: DecisionReason::PolicyDenied,
                 status_code: 403,
-            })
+            });
+        // `TRACE` makes the upstream echo the request, injected credential
+        // included, and `CONNECT` asks for an unscanned tunnel. Neither may be
+        // forwarded, even by a permissive policy or in shadow mode.
+        if matches!(
+            self.canonical.meta.method,
+            HttpMethod::Trace | HttpMethod::Connect
+        ) && matches!(verdict, Decision::Allow { .. } | Decision::WouldDeny { .. })
+        {
+            return Decision::Deny {
+                rule_id: "broker.forbidden-method".to_owned(),
+                reason: DecisionReason::PolicyDenied,
+                status_code: 405,
+            };
+        }
+        verdict
     }
 
     fn taps_usage(&self) -> bool {

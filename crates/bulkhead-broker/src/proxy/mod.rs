@@ -288,8 +288,9 @@ impl Shared {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let recorded = self.record_if_revoked().await;
-        self.revoke_provider_sessions().await;
+        // Concurrent, so a stalled audit disk cannot keep credentials alive.
+        let (recorded, ()) =
+            tokio::join!(self.record_if_revoked(), self.revoke_provider_sessions());
         if !recorded {
             // A revocation may have arrived during the release.
             self.record_if_revoked().await;
