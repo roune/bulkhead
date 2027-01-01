@@ -280,6 +280,14 @@ impl Shared {
     }
 }
 
+/// Checks a group led by another adapter's root process. Sends no signal.
+pub(crate) fn pid_group_has_live_members(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .is_some_and(group_has_live_members)
+}
+
 fn group_has_live_members(pgid: Pid) -> bool {
     if test_kill_process_group(pgid) == Err(Errno::SRCH) {
         return false;

@@ -10,7 +10,9 @@ use bulkhead_core::RuntimeError;
 /// A dedicated, caller-created cgroup v2 directory for one supervised session.
 ///
 /// Unlike a process group, membership survives `setsid()` and `setpgid()`, and
-/// `cgroup.kill` is atomic with respect to concurrent forks.
+/// `cgroup.kill` is atomic with respect to concurrent forks. The sandbox must
+/// deny writes to cgroupfs, or a process running as the cgroup's owner could
+/// move itself to a sibling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CgroupV2 {
     dir: PathBuf,

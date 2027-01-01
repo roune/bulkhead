@@ -10,16 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bulkhead_core::{
-    AuditEventKind, AuditSink, BoxFuture, RevocationReason, RuntimeError, SandboxExit,
-    SandboxHandle, TerminationReason, TripwireKind,
+    AuditError, AuditEvent, AuditEventKind, AuditPermit, AuditSink, AutonomousAccountingSource,
+    BoxFuture, RevocationReason, RuntimeError, SandboxExit, SandboxHandle, TerminationReason,
+    TripwireKind, TurnActivityObserver,
 };
 use bulkhead_watch::{
-    AuditSinkConfig, ChildCommand, JsonlAuditSink, KillSwitch, LaunchError, SupervisedChild,
-    SupervisionReport,
+    AuditSinkConfig, ChildCommand, JsonlAuditSink, KillSwitch, LaunchError, RequestActivity,
+    SupervisedChild, SupervisionReport, TurnMode,
 };
 use common::{
     HookedBackend, TestDir, event_names, is_alive, open_sink, parse_events, read_pid,
-    session_start, shell, supervisor, verified_events,
+    session_start, shell, supervisor, supervisor_in, verified_events,
 };
 
 async fn run_script(script: &str) -> (SupervisionReport, Vec<AuditEventKind>) {
@@ -472,14 +473,216 @@ fn runtime_shutdown_tears_the_session_down() {
 }
 
 #[tokio::test]
-async fn panicking_launch_is_a_runtime_error() {
+async fn panicking_launch_is_revoked_and_audited() {
     let dir = TestDir::new("launch-panic");
+    let log = dir.file("audit.jsonl");
     let switch = KillSwitch::new(|_| {});
-    let report = supervisor(open_sink(&dir.file("audit.jsonl"), &switch), &switch)
+    let report = supervisor(open_sink(&log, &switch), &switch)
         .run(session_start(), || async { panic!("adapter bug") })
         .await;
     assert_eq!(report.exit_code, 125);
     assert!(report.runtime_error.is_some());
+    assert_eq!(report.audit_error, None);
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "finished"]
+    );
+}
+
+/// Adapter whose `wait` panics and whose drop does nothing.
+struct PanickingWait(Arc<SupervisedChild>);
+
+impl SandboxHandle for PanickingWait {
+    fn pid(&self) -> Option<u32> {
+        self.0.pid()
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        self.0.kill()
+    }
+
+    fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
+        panic!("adapter bug")
+    }
+}
+
+#[tokio::test]
+async fn panicking_adapter_is_revoked_then_killed() {
+    let dir = TestDir::new("wait-panic");
+    let log = dir.file("audit.jsonl");
+    let child = Arc::new(shell("exec sleep 300", &dir).spawn().unwrap());
+    let pid = i32::try_from(child.pid().unwrap()).unwrap();
+    let alive_at_revocation = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&alive_at_revocation);
+    let switch = KillSwitch::new(move |_| observed.store(is_alive(pid), Ordering::SeqCst));
+    let handle = PanickingWait(Arc::clone(&child));
+    let report = supervisor(open_sink(&log, &switch), &switch)
+        .run(session_start(), move || async move {
+            Ok(Box::new(handle) as Box<dyn SandboxHandle>)
+        })
+        .await;
+    assert!(alive_at_revocation.load(Ordering::SeqCst));
+    child.wait().await.unwrap();
+    assert!(!is_alive(pid));
+    assert_eq!(report.exit_code, 125);
+    // The kill was sent but never confirmed, so it is not recorded as done.
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "finished"]
+    );
+}
+
+/// Adapter that, like one that only tracks its root, reports an exit while the
+/// root's group still has members.
+struct RootOnly(Arc<SupervisedChild>);
+
+impl SandboxHandle for RootOnly {
+    fn pid(&self) -> Option<u32> {
+        self.0.pid()
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
+        Box::pin(async {
+            Ok(SandboxExit {
+                exit_code: Some(0),
+                signal: None,
+            })
+        })
+    }
+}
+
+/// An adapter's word is not enough: a live group means the kill is unconfirmed.
+#[tokio::test]
+async fn surviving_group_is_never_recorded_as_killed() {
+    for trip in [true, false] {
+        let dir = TestDir::new("survivor");
+        let log = dir.file("audit.jsonl");
+        let child = Arc::new(shell("exec sleep 300", &dir).spawn().unwrap());
+        let switch = KillSwitch::new(|_| {});
+        let handle = RootOnly(Arc::clone(&child));
+        let remote = switch.clone();
+        let report = supervisor(open_sink(&log, &switch), &switch)
+            .run(session_start(), move || async move {
+                if trip {
+                    remote.trigger(RevocationReason::Tripwire(TripwireKind::DeniedBurst));
+                }
+                Ok(Box::new(handle) as Box<dyn SandboxHandle>)
+            })
+            .await;
+        child.kill().await.unwrap();
+        assert_eq!(report.exit_code, 125, "trip={trip}");
+        assert!(matches!(
+            report.runtime_error,
+            Some(RuntimeError::TerminationFailed(_))
+        ));
+        assert_eq!(
+            event_names(&verified_events(&log)),
+            ["started", "revoked", "finished"],
+            "trip={trip}"
+        );
+    }
+}
+
+/// A disk that hangs for good cannot keep the report from being delivered, even
+/// when the supervisor holds the only reference to the sink.
+#[tokio::test]
+async fn hung_disk_does_not_withhold_the_report() {
+    let dir = TestDir::new("hung-disk");
+    let (sink, _) = hooked_sink(None, |last| {
+        if last.contains("session_finished") {
+            std::thread::sleep(Duration::from_secs(3_600));
+        }
+        Ok(())
+    });
+    let switch = KillSwitch::new(|_| {});
+    let run = supervisor(sink, &switch).run_command(session_start(), shell("exit 0", &dir));
+    let report = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("report delivered");
+    assert_eq!(report.exit_code, 121);
+}
+
+/// Interactive transitions reach the log before the final record, and losing
+/// one fails the run.
+#[tokio::test]
+async fn interactive_transitions_are_flushed_before_the_final_record() {
+    for broken in [false, true] {
+        let dir = TestDir::new("interactive");
+        let (sink, log) = hooked_sink(None, |_| Ok(()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let sink: Arc<dyn AuditSink> = if broken {
+            Arc::new(FailingTransitions(sink, Arc::clone(&fail)))
+        } else {
+            sink
+        };
+        let switch = KillSwitch::new(|_| {});
+        let (supervisor, activity) = supervisor_in(TurnMode::Interactive, sink, &switch);
+        let (agent, go) = (dir.file("agent"), dir.file("go"));
+        let tracker = Arc::clone(&activity);
+        let turn = std::thread::spawn(move || {
+            read_pid(&agent);
+            tracker.on_human_submit();
+            let span = tracker.begin_request(RequestActivity::INFERENCE).unwrap();
+            fail.store(true, Ordering::SeqCst);
+            std::fs::write(go, "").unwrap();
+            span
+        });
+        let report = supervisor
+            .run_command(
+                session_start(),
+                shell(
+                    r#"echo $$ > "$1/agent"; until [ -e "$1/go" ]; do sleep 0.01; done"#,
+                    &dir,
+                ),
+            )
+            .await;
+        // The span is still open, so `finish` itself emits the turn end.
+        drop(turn.join().unwrap());
+        assert_eq!(
+            report.activity.source,
+            AutonomousAccountingSource::InteractiveL7Tty
+        );
+        if broken {
+            assert_eq!(report.exit_code, 121);
+        } else {
+            assert_eq!(report.exit_code, 0);
+            assert_eq!(
+                event_names(&parse_events(&log.lock().unwrap())),
+                ["started", "turn", "turn", "turn", "finished"]
+            );
+        }
+    }
+}
+
+/// Once switched on, has no free slots and cannot write transitions.
+struct FailingTransitions(Arc<dyn AuditSink>, Arc<AtomicBool>);
+
+impl AuditSink for FailingTransitions {
+    fn is_healthy(&self) -> bool {
+        self.0.is_healthy()
+    }
+
+    fn reserve(&self) -> Result<Box<dyn AuditPermit>, AuditError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(AuditError::BufferSaturated);
+        }
+        self.0.reserve()
+    }
+
+    fn record_and_wait(&self, event: AuditEvent) -> BoxFuture<'_, Result<u64, AuditError>> {
+        if matches!(event.kind, AuditEventKind::TurnTransition { .. }) {
+            return Box::pin(async { Err(AuditError::IoFailed("lost".to_owned())) });
+        }
+        self.0.record_and_wait(event)
+    }
+
+    fn flush(&self) -> BoxFuture<'_, Result<(), AuditError>> {
+        self.0.flush()
+    }
 }
 
 /// A stalled disk delays Phase 2 by a bounded amount and loses no record.

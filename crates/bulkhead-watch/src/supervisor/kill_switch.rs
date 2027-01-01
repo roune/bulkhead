@@ -92,6 +92,19 @@ impl KillSwitch {
         self.claim(reason, None)
     }
 
+    /// Triggers the switch from its own thread, so a hook that hangs blocks
+    /// neither the caller nor an async runtime's shutdown.
+    pub(crate) fn trigger_detached(&self, reason: RevocationReason) {
+        let switch = self.clone();
+        let spawned = thread::Builder::new()
+            .name("bulkhead-revoke".to_owned())
+            .spawn(move || switch.trigger(reason));
+        if spawned.is_err() {
+            // Out of threads, possibly because of the agent being killed.
+            self.trigger(reason);
+        }
+    }
+
     /// Triggers an operator cancellation caused by `signal` (`SIGINT`,
     /// `SIGTERM`), which sets the exit code to `128 + signal`.
     pub fn cancel_with_signal(&self, signal: i32) -> bool {

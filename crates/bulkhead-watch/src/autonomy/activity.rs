@@ -18,7 +18,8 @@
 //! Human idle is always derived as `wall - autonomous`, so the two sum to the
 //! wall clock by construction. Autonomous time is counted on a millisecond
 //! timeline, the resolution of [`AuditEventKind::TurnTransition`], so replaying
-//! the audit log reproduces it exactly. Proxy and inference sub-buckets keep
+//! the logged transitions reproduces it exactly, given the idle timeout and the
+//! session's monotonic end, which the audit schema does not record. Proxy and inference sub-buckets keep
 //! nanosecond resolution because a single broker pre-flight takes microseconds.
 
 use std::collections::VecDeque;

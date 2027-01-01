@@ -79,13 +79,22 @@ pub fn open_sink(path: &Path, switch: &KillSwitch) -> Arc<dyn AuditSink> {
 }
 
 pub fn supervisor(sink: Arc<dyn AuditSink>, switch: &KillSwitch) -> Supervisor {
+    supervisor_in(TurnMode::Headless, sink, switch).0
+}
+
+pub fn supervisor_in(
+    mode: TurnMode,
+    sink: Arc<dyn AuditSink>,
+    switch: &KillSwitch,
+) -> (Supervisor, Arc<TurnActivity>) {
     let (session, run) = ids();
     let activity = TurnActivity::new(
-        TurnActivityConfig::new(session.clone(), run.clone(), TurnMode::Headless),
+        TurnActivityConfig::new(session.clone(), run.clone(), mode),
         Arc::new(SystemClock::new()),
         Arc::clone(&sink),
     );
-    Supervisor::new(session, run, sink, switch.clone(), activity)
+    let supervisor = Supervisor::new(session, run, sink, switch.clone(), Arc::clone(&activity));
+    (supervisor, activity)
 }
 
 /// `/bin/sh -c script sh <dir>`, so scripts refer to the test directory as `$1`.
