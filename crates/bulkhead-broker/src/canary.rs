@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use bulkhead_core::{CredentialSlot, PlaceholderToken};
 use bytes::{Bytes, BytesMut};
 use thiserror::Error;
@@ -35,6 +35,9 @@ pub struct CanaryHit {
 }
 
 /// Aho-Corasick matcher over all placeholders of one session.
+///
+/// Matching ignores ASCII case: placeholders are lowercase hex, so changing case
+/// would otherwise be a lossless way around the canary.
 pub struct PlaceholderMatcher {
     automaton: Option<AhoCorasick>,
     slots: Vec<CredentialSlot>,
@@ -64,7 +67,10 @@ impl PlaceholderMatcher {
         let automaton = if patterns.is_empty() {
             None
         } else {
-            Some(AhoCorasick::new(&patterns).map_err(|e| MatcherBuildError(e.to_string()))?)
+            let built = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(&patterns);
+            Some(built.map_err(|e| MatcherBuildError(e.to_string()))?)
         };
         Ok(Self {
             automaton,
@@ -123,6 +129,12 @@ impl RollingScanner {
         }
     }
 
+    /// Continues after a prefix that was scanned elsewhere, whose last `overlap`
+    /// bytes are `tail`.
+    const fn resume(matcher: Arc<PlaceholderMatcher>, tail: Bytes) -> Self {
+        Self { matcher, tail }
+    }
+
     /// Scans `chunk` together with the withheld tail, appending the bytes that
     /// are now safe to forward to `out`.
     ///
@@ -174,8 +186,60 @@ impl RollingScanner {
 
     fn release(&mut self, mut scanned: Bytes, out: &mut VecDeque<Bytes>) {
         let keep_from = scanned.len().saturating_sub(self.matcher.overlap());
-        self.tail = scanned.split_off(keep_from);
+        // Copied so a stalled upload does not pin the chunk's allocation.
+        self.tail = Bytes::copy_from_slice(&scanned[keep_from..]);
+        scanned.truncate(keep_from);
         push_nonempty(out, scanned);
+    }
+}
+
+/// Contiguous, scanned head of a body.
+///
+/// Storage is allocated once at its final size, so memory use does not depend
+/// on how the peer chunks its upload.
+#[derive(Debug)]
+pub(crate) struct ScannedPrefix {
+    matcher: Arc<PlaceholderMatcher>,
+    buf: Vec<u8>,
+    capacity: usize,
+}
+
+impl ScannedPrefix {
+    pub(crate) fn with_capacity(matcher: Arc<PlaceholderMatcher>, capacity: usize) -> Self {
+        Self {
+            matcher,
+            buf: Vec::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.buf.len() >= self.capacity
+    }
+
+    /// Moves bytes from the front of `chunk` until it is empty or the prefix is
+    /// full, scanning them together with the overlap already held.
+    pub(crate) fn fill(&mut self, chunk: &mut Bytes) -> Result<(), CanaryHit> {
+        let room = self.capacity.saturating_sub(self.buf.len());
+        let taken = chunk.split_to(room.min(chunk.len()));
+        let scan_from = self.buf.len().saturating_sub(self.matcher.overlap());
+        self.buf.extend_from_slice(&taken);
+        self.matcher
+            .find(&self.buf[scan_from..])
+            .map_or(Ok(()), Err)
+    }
+
+    /// The whole body, once it has ended.
+    pub(crate) fn finish(self) -> (Vec<u8>, RollingScanner) {
+        (self.buf, RollingScanner::new(self.matcher))
+    }
+
+    /// The releasable bytes, and a scanner holding back the overlap window.
+    pub(crate) fn split(mut self) -> (Vec<u8>, RollingScanner) {
+        let keep_from = self.buf.len().saturating_sub(self.matcher.overlap());
+        let tail = Bytes::copy_from_slice(&self.buf[keep_from..]);
+        self.buf.truncate(keep_from);
+        (self.buf, RollingScanner::resume(self.matcher, tail))
     }
 }
 
@@ -281,6 +345,48 @@ mod tests {
                 assert!(released.iter().all(|b| *b == b'.'));
             }
         }
+    }
+
+    #[test]
+    fn prefix_memory_is_fixed_under_one_byte_chunks_and_seams_are_scanned() {
+        let (matcher, raw) = fixture();
+        let capacity = 64 * 1024;
+        let mut prefix = ScannedPrefix::with_capacity(Arc::clone(&matcher), capacity);
+        let allocated = prefix.buf.capacity();
+        while !prefix.is_full() {
+            prefix.fill(&mut Bytes::from_static(b".")).unwrap();
+        }
+        assert_eq!(
+            (prefix.buf.len(), prefix.buf.capacity()),
+            (capacity, allocated)
+        );
+        let mut extra = Bytes::from_static(b"abc");
+        prefix.fill(&mut extra).unwrap();
+        assert_eq!(extra, "abc", "a full prefix takes nothing");
+
+        // The placeholder straddles the end of the prefix.
+        for split in 1..raw[0].len() {
+            let (head, tail) = raw[0].split_at(split);
+            let mut prefix = ScannedPrefix::with_capacity(Arc::clone(&matcher), 300 + split);
+            prefix.fill(&mut Bytes::from(vec![b'.'; 300])).unwrap();
+            for byte in head.bytes() {
+                prefix.fill(&mut Bytes::from(vec![byte])).unwrap();
+            }
+            let (released, mut scanner) = prefix.split();
+            assert!(released.iter().all(|b| *b == b'.'));
+            let mut out = VecDeque::new();
+            let tail = Bytes::copy_from_slice(tail.as_bytes());
+            assert!(scanner.push(tail, &mut out).is_err(), "split {split}");
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn matching_ignores_ascii_case() {
+        let (matcher, raw) = fixture();
+        let upper = raw[0].to_ascii_uppercase();
+        assert!(matcher.find(upper.as_bytes()).is_some());
+        assert_eq!(matcher.redact(&upper), REDACTED);
     }
 
     #[test]

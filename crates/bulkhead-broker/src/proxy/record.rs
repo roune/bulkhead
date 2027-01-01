@@ -4,10 +4,11 @@
 //! A [`RequestRecord`] owns the queue slot reserved at Stage 2. Blocking paths
 //! consume it with [`RequestRecord::commit_block`]; every other path, including
 //! a future or body dropped by revocation or client disconnect, commits from
-//! `Drop`. No request that passed Stage 2 can therefore go unrecorded.
+//! `Drop`. If the upstream finishes responding before the upload ends, the record
+//! passes to the upload through [`RequestFlags`] and commits when that ends. No request that passed Stage 2 can therefore go unrecorded.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bulkhead_core::{
     AuditError, AuditEvent, AuditEventKind, AuditPermit, CredentialSlot, Decision, DecisionReason,
@@ -19,6 +20,24 @@ use super::Shared;
 use super::canonical::Canonical;
 use super::respond::rule_id;
 
+/// Who is responsible for the audit record while an upload runs.
+#[derive(Debug, Default)]
+enum Upload {
+    /// Forwarding; the handler or response body owns the record.
+    #[default]
+    Running,
+    /// Forwarding; the response is complete and its record waits here.
+    Parked(Box<RequestRecord>),
+    /// Ended, or its record is committed: nothing more may be forwarded.
+    Over,
+}
+
+#[derive(Debug, Default)]
+struct Egress {
+    upload: Upload,
+    bytes: u64,
+}
+
 /// State shared between a request's handler and its streaming bodies.
 #[derive(Debug, Default)]
 pub(crate) struct RequestFlags {
@@ -28,7 +47,7 @@ pub(crate) struct RequestFlags {
     shadow: OnceLock<Decision>,
     client_failed: AtomicBool,
     upload_complete: AtomicBool,
-    bytes_egress: AtomicU64,
+    egress: Mutex<Egress>,
 }
 
 impl RequestFlags {
@@ -54,14 +73,53 @@ impl RequestFlags {
 
     pub(crate) fn finish_upload(&self) {
         self.upload_complete.store(true, Ordering::Release);
+        self.end_upload();
     }
 
     pub(crate) fn upload_complete(&self) -> bool {
         self.upload_complete.load(Ordering::Acquire)
     }
 
-    pub(crate) fn add_egress(&self, bytes: u64) {
-        self.bytes_egress.fetch_add(bytes, Ordering::AcqRel);
+    fn egress(&self) -> MutexGuard<'_, Egress> {
+        self.egress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts bytes about to be forwarded. Returns `false` if the record is
+    /// already committed, in which case they must not be sent.
+    #[must_use]
+    pub(crate) fn add_egress(&self, bytes: u64) -> bool {
+        let mut egress = self.egress();
+        if matches!(egress.upload, Upload::Over) {
+            return false;
+        }
+        egress.bytes += bytes;
+        true
+    }
+
+    /// Ends the upload, committing a record left waiting for it.
+    pub(crate) fn end_upload(&self) {
+        let previous = std::mem::replace(&mut self.egress().upload, Upload::Over);
+        // Committing takes the lock again, which `previous` no longer holds.
+        if let Upload::Parked(record) = previous {
+            drop(record);
+        }
+    }
+
+    /// Leaves `record` with a running upload, or returns it if that has ended.
+    fn park(&self, record: RequestRecord) -> Option<RequestRecord> {
+        let mut egress = self.egress();
+        if matches!(egress.upload, Upload::Over) {
+            return Some(record);
+        }
+        egress.upload = Upload::Parked(Box::new(record));
+        None
+    }
+
+    /// Stops further forwarding and returns the final byte count.
+    fn close(&self) -> u64 {
+        let mut egress = self.egress();
+        egress.upload = Upload::Over;
+        egress.bytes
     }
 }
 
@@ -110,7 +168,7 @@ impl RequestRecord {
             flags: Arc::new(RequestFlags::default()),
             audit: HttpRequestAudit {
                 transport: request.meta.transport,
-                method: request.meta.method.clone(),
+                method: request.audit_method.clone(),
                 host: request.audit_host.clone(),
                 path: request.audit_path.clone(),
                 traffic_class: request.meta.traffic_class,
@@ -177,6 +235,15 @@ impl RequestRecord {
         self.end = End::Complete;
     }
 
+    /// Commits now, or once a still-running upload ends after a complete
+    /// response. An incomplete exchange commits now, which stops its upload.
+    pub(crate) fn settle(self) {
+        if self.end == End::Complete {
+            let flags = Arc::clone(&self.flags);
+            drop(flags.park(self));
+        }
+    }
+
     pub(crate) fn upstream_failed(&mut self) {
         self.end = End::UpstreamFailed;
     }
@@ -227,7 +294,7 @@ impl RequestRecord {
     /// Applies RFC-004 §3.3 classification and builds the audit event.
     fn finalize(&mut self) -> AuditEvent {
         let audit = &mut self.audit;
-        audit.bytes_egress = self.flags.bytes_egress.load(Ordering::Acquire);
+        audit.bytes_egress = self.flags.close();
         audit.timings.t_finish_us = self.shared.now_us();
         let complete = self.end == End::Complete;
         if self.end != End::Blocked {

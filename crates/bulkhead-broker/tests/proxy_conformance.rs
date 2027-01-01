@@ -4,21 +4,23 @@
 mod support;
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bulkhead_broker::ReverseProxy;
 use bulkhead_broker::upstream::tls_config_with_roots;
 use bulkhead_core::{
-    AuditEventKind, Decision, DecisionReason, PolicyMode, RevocationReason, TrafficClass,
-    TripwireKind, UsageExtractionStatus,
+    AuditEvent, AuditEventKind, AuditSink, Decision, DecisionReason, PolicyMode, RevocationReason,
+    TrafficClass, TripwireKind, UsageExtractionStatus,
 };
 use bulkhead_watch::audit::{AuditSinkConfig, AuditWriterBackend, JsonlAuditSink};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body::Frame;
 use http_body_util::BodyExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 
 use support::*;
@@ -346,13 +348,52 @@ async fn missing_or_foreign_auth_is_rejected_without_burning_budget() {
     assert_eq!(upstream.hits(), 0);
 }
 
+#[tokio::test]
+async fn expired_credentials_are_renewed_and_released_with_the_session() {
+    let upstream = Upstream::echo_ok().await;
+    let provider = Arc::new(VendingProvider::default());
+    let seam = Arc::clone(&provider);
+    let toml = policy(&format!("http://{}", upstream.addr), "");
+    let session = Session::start_with(&toml, |c| c.providers = vec![seam]).await;
+    let mut client = session.client().await;
+    let response = client.send(session.llm(), "{}").await.unwrap();
+    assert_eq!(response.status(), 200);
+    // Two slots resolve at startup; the third value is the renewal.
+    assert!(upstream.saw("x-api-key: vended-2"));
+    session
+        .proxy
+        .lease()
+        .revoke_now(RevocationReason::OperatorCancel);
+    session.finish().await;
+    assert_eq!(provider.released.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_start_releases_credentials_already_vended() {
+    let provider = Arc::new(VendingProvider {
+        broken: Some("scm"),
+        ..VendingProvider::default()
+    });
+    let lease = lease();
+    let backend = FaultyBackend {
+        armed: Arc::default(),
+        stalled: Arc::default(),
+    };
+    let sink = JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(4)).unwrap();
+    let mut config = config(lease, &policy("https://api.example.com", ""), &sink);
+    config.providers = vec![Arc::clone(&provider) as _];
+    assert!(ReverseProxy::start(config).await.is_err());
+    assert_eq!(provider.resolved.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.released.load(Ordering::SeqCst), 1);
+}
+
 // -- Tripwires --------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn misplaced_placeholders_kill_the_session_before_any_upstream_hit() {
     let (upstream, ticks) = ticking_upstream().await;
     type Build = fn(&str) -> (http::request::Builder, Vec<u8>);
-    let vectors: [(&str, Build); 9] = [
+    let vectors: [(&str, Build); 11] = [
         ("unmatched prefix", |ph| {
             (
                 Request::get("/evil/collect").header("x-api-key", ph),
@@ -372,6 +413,13 @@ async fn misplaced_placeholders_kill_the_session_before_any_upstream_hit() {
         ("wrong header", |ph| {
             let request = Request::post("/llm/v1/messages").header("x-api-key", ph);
             (request.header("x-debug", format!("key={ph}")), vec![])
+        }),
+        ("method", |ph| (Request::get("/open/x").method(ph), vec![])),
+        ("uppercased body", |ph| {
+            (
+                Request::post("/open/x"),
+                ph.to_ascii_uppercase().into_bytes(),
+            )
         }),
         ("header name", |ph| {
             (Request::get("/open/x").header(ph, "1"), vec![])
@@ -611,6 +659,148 @@ async fn placeholder_split_deep_in_a_stream_aborts_without_leaking_a_byte() {
     }
 }
 
+/// Reads through the end of a request head.
+async fn read_head(tcp: &mut TcpStream) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        match tcp.read_u8().await {
+            Ok(byte) => head.push(byte),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Upstream that answers as soon as it has the request head, then keeps
+/// reading. Returns its address and everything it read after the head.
+async fn early_responder() -> (std::net::SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        read_head(&mut tcp).await;
+        tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 64 * KIB];
+        while let Ok(n @ 1..) = tcp.read(&mut buf).await {
+            log.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    (addr, seen)
+}
+
+/// An upload outliving its response stays metered, capped, and scanned, and the
+/// one record for the request says how it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_outliving_an_early_response_stay_audited() {
+    for ending in ["clean", "placeholder", "egress-cap"] {
+        let (addr, seen) = early_responder().await;
+        let toml = format!(
+            "{}\n[budgets.internal]\nmax_egress_bytes = {}\n",
+            policy(&format!("http://{addr}"), ""),
+            if ending == "egress-cap" {
+                1024 * KIB
+            } else {
+                64 * 1024 * KIB
+            }
+        );
+        let session = Session::start(&toml).await;
+        let placeholder = session.placeholder("llm");
+        let mut tcp = TcpStream::connect(session.proxy.local_addr())
+            .await
+            .unwrap();
+        // A declared length over the cap would be refused before forwarding.
+        let framing = if ending == "egress-cap" {
+            format!("transfer-encoding: chunked\r\n\r\n{:x}\r\n", 2048 * KIB)
+        } else {
+            format!("content-length: {}\r\n\r\n", 2048 * KIB)
+        };
+        let head = format!(
+            "POST /open/u HTTP/1.1\r\nhost: {}\r\n{framing}",
+            session.proxy.local_addr(),
+        );
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        tcp.write_all(&vec![b'.'; 512 * KIB]).await.unwrap();
+        // The complete response arrives while most of the upload is outstanding.
+        let mut response = Vec::new();
+        while !response.ends_with(b"ok") {
+            response.push(tcp.read_u8().await.unwrap());
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+
+        let mut rest = vec![b'.'; 1536 * KIB];
+        if ending == "placeholder" {
+            rest[512 * KIB..][..placeholder.len()].copy_from_slice(placeholder.as_bytes());
+        }
+        let _ = tcp.write_all(&rest).await;
+        let proxy = &session.proxy;
+        match ending {
+            "clean" => {
+                eventually("upload completes", || {
+                    seen.lock().unwrap().len() == 2048 * KIB
+                })
+                .await;
+            }
+            "placeholder" => {
+                eventually("canary revokes", || proxy.lease().is_revoked()).await;
+            }
+            _ => {
+                eventually("cap is hit", || {
+                    proxy.traffic_summary()[&TrafficClass::Internal].budget_rejected_calls == 1
+                })
+                .await;
+            }
+        }
+        drop(tcp);
+        let events = session.finish().await;
+        let records = requests(&events);
+        assert_eq!(records.len(), 1, "{ending}");
+        let record = records[0];
+        let received = seen.lock().unwrap().clone();
+        let filler = received.iter().filter(|b| **b == b'.').count();
+        if ending != "egress-cap" {
+            assert_eq!(filler, received.len(), "{ending}: leaked");
+        }
+        assert!(record.bytes_egress >= filler as u64, "{ending}");
+        match ending {
+            "clean" => {
+                assert!(matches!(record.decision, Decision::Allow { .. }));
+                assert_eq!(record.bytes_egress, 2048 * KIB as u64);
+            }
+            "placeholder" => assert!(matches!(record.decision, Decision::Tripwire { .. })),
+            _ => {
+                assert!(matches!(record.decision, Decision::BudgetExceeded { .. }));
+                assert!(record.bytes_egress <= 1024 * KIB as u64);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_byte_chunks_are_reassembled_exactly() {
+    let upstream = Upstream::start(|req| async move {
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        Response::new(body.to_vec().into())
+    })
+    .await;
+    let session = Session::start(&policy(&format!("http://{}", upstream.addr), "")).await;
+    let payload: Vec<u8> = (0..4 * KIB).map(|i| (i % 251) as u8).collect();
+    let (tx, body) = channel_body();
+    let bytes = payload.clone();
+    tokio::spawn(async move {
+        for byte in bytes {
+            tx.send(data(vec![byte])).await.unwrap();
+        }
+    });
+    let mut client = session.client().await;
+    let response = client.send(Request::post("/open/x"), body).await.unwrap();
+    let echoed = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(echoed == payload);
+    session.finish().await;
+}
+
 #[tokio::test]
 async fn strict_routes_reject_large_bodies_up_front() {
     let upstream = Upstream::echo_ok().await;
@@ -706,7 +896,7 @@ async fn a_validated_answer_is_pinned_for_the_session() {
 }
 
 #[tokio::test]
-async fn connections_are_pooled_and_stale_ones_are_replaced() {
+async fn upstream_connections_are_reused() {
     let upstream = Upstream::echo_ok().await;
     let session = Session::start(&policy(&format!("http://{}", upstream.addr), "")).await;
     let mut client = session.client().await;
@@ -716,6 +906,59 @@ async fn connections_are_pooled_and_stale_ones_are_replaced() {
     }
     assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
     session.finish().await;
+}
+
+#[tokio::test]
+async fn silently_closed_pooled_connections_are_replaced() {
+    // Promises keep-alive, then hangs up after every response.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            read_head(&mut tcp).await;
+            let _ = tcp
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+    let session = Session::start(&policy(&format!("http://{addr}"), "")).await;
+    let mut client = session.client().await;
+    for _ in 0..50 {
+        let response = client.send(Request::get("/open/x"), "").await.unwrap();
+        assert_eq!(response.status(), 200);
+        text(response).await;
+    }
+    session.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_lookup_is_never_retried_past_the_address_check() {
+    // SERVFAIL first, then a metadata address: the second answer must only ever
+    // be seen by the Stage 4 check of the next request.
+    let resolver = ScriptedResolver::new(&[&[], &["169.254.169.254"]]);
+    let seam = Arc::clone(&resolver);
+    let toml = policy("https://api.example.com", "");
+    let session = Session::start_with(&toml, |c| c.resolver = seam).await;
+    let mut client = session.client().await;
+    let response = client.send(session.llm(), "{}").await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session.proxy.budgets().admitted_calls(TrafficClass::Llm), 0);
+    text(response).await;
+
+    let response = client.send(session.llm(), "{}").await.unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(
+        header(&response, "x-bulkhead-reason"),
+        "tripwire_metadata_ssrf"
+    );
+    assert!(session.proxy.lease().is_revoked());
+    let events = session.finish().await;
+    let records = requests(&events);
+    assert!(matches!(records[0].decision, Decision::Allow { .. }));
+    assert_eq!(records[0].status_code, 502);
+    assert!(matches!(records[1].decision, Decision::Tripwire { .. }));
 }
 
 #[tokio::test]
@@ -838,6 +1081,48 @@ async fn audit_write_fault_blocks_requests_and_severs_live_streams() {
         assert_eq!(upstream.hits(), hits);
         assert!(proxy.shutdown().await.is_err(), "sink stays faulted");
     }
+}
+
+/// No request notices this fault and the sink has no revocation hook: the
+/// stream must still be cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbound_sink_fault_severs_streams_without_further_requests() {
+    let (upstream, ticks) = ticking_upstream().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let backend = FaultyBackend {
+        armed: Arc::clone(&armed),
+        stalled: Arc::default(),
+    };
+    let sink = JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(16)).unwrap();
+    let toml = policy(&format!("http://{}", upstream.addr), "");
+    let config = config(lease(), &toml, &sink);
+    let event = AuditEvent {
+        session_id: config.lease.session_id().clone(),
+        run_id: config.run_id.clone(),
+        timestamp_ms: 0,
+        durability: bulkhead_core::Durability::DiskBarrier,
+        kind: AuditEventKind::SessionRevoked {
+            reason: RevocationReason::OperatorCancel,
+            phase1_us: 0,
+        },
+    };
+    let proxy = ReverseProxy::start(config).await.unwrap();
+    let mut client = Client::connect(proxy.local_addr()).await;
+    let request = Request::get("/open/stream");
+    let mut stream = client.send(request, "").await.unwrap().into_body();
+    ticks.send("tick").unwrap();
+    stream.frame().await.unwrap().unwrap();
+
+    armed.store(true, Ordering::SeqCst);
+    sink.record_and_wait(event).await.unwrap_err();
+    let end = tokio::time::timeout(Duration::from_secs(2), stream.frame())
+        .await
+        .expect("stream must be cut");
+    assert!(end.is_none_or(|f| f.is_err()));
+    assert_eq!(
+        proxy.lease().revocation_reason(),
+        Some(RevocationReason::AuditFailed)
+    );
 }
 
 #[tokio::test]
@@ -1207,6 +1492,33 @@ async fn streamed_usage_is_extracted_untouched_and_gates_the_next_request() {
     assert_eq!((usage.input_tokens, usage.output_tokens), (120, 42));
     assert_eq!(usage.model_id.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(record.bytes_ingress, SSE.concat().len() as u64);
+}
+
+#[tokio::test]
+async fn mid_stream_cutoff_revokes_as_soon_as_usage_is_known() {
+    for (enforcement, kills) in [("next_request", false), ("mid_stream_cutoff", true)] {
+        let upstream = Upstream::start(|req| async move {
+            let _ = req.into_body().collect().await;
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(SSE.concat().into_bytes().into())
+                .unwrap()
+        })
+        .await;
+        let toml = format!(
+            "{}\n[budgets.llm]\nmax_output_tokens = 41\non_exhausted = \"hard_stop\"\n\
+             [accounting]\ntoken_enforcement = \"{enforcement}\"\n",
+            policy(&format!("http://{}", upstream.addr), "")
+        );
+        let session = Session::start(&toml).await;
+        let mut client = session.client().await;
+        if let Ok(response) = client.send(session.llm(), "{}").await {
+            let _ = response.into_body().collect().await;
+        }
+        assert_eq!(session.proxy.budgets().raw_output_tokens(), 42);
+        assert_eq!(session.proxy.lease().is_revoked(), kills, "{enforcement}");
+        session.finish().await;
+    }
 }
 
 #[tokio::test]

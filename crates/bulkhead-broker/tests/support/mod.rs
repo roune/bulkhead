@@ -234,7 +234,8 @@ impl Upstream {
 
     pub fn saw(&self, needle: &str) -> bool {
         let wire = self.wire.lock().unwrap();
-        wire.windows(needle.len()).any(|w| w == needle.as_bytes())
+        wire.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
     }
 }
 
@@ -297,6 +298,47 @@ pub async fn text(response: Response<Incoming>) -> String {
 
 // -- Seams ------------------------------------------------------------------
 
+/// Provider vending short-lived numbered secrets and counting releases.
+#[derive(Debug, Default)]
+pub struct VendingProvider {
+    pub resolved: AtomicUsize,
+    pub released: AtomicUsize,
+    /// Slot that always fails to resolve.
+    pub broken: Option<&'static str>,
+}
+
+impl CredentialProvider for VendingProvider {
+    fn scheme(&self) -> &'static str {
+        "env"
+    }
+
+    fn resolve(
+        &self,
+        req: CredentialRequest,
+    ) -> BoxFuture<'_, Result<ResolvedCredential, CredentialError>> {
+        Box::pin(async move {
+            if self.broken == Some(req.slot.as_str()) {
+                return Err(CredentialError::ProviderUnavailable {
+                    slot: req.slot.to_string(),
+                    detail: "scripted failure".to_owned(),
+                });
+            }
+            let n = self.resolved.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedCredential {
+                slot: req.slot,
+                secret: SecretValue::new(format!("vended-{n}")),
+                // Already expired, so every use has to renew.
+                expires_at_ms: Some(1),
+            })
+        })
+    }
+
+    fn revoke_session(&self, _session_id: SessionId) -> BoxFuture<'_, Result<(), CredentialError>> {
+        self.released.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[derive(Debug)]
 pub struct StaticProvider;
 
@@ -322,6 +364,7 @@ impl CredentialProvider for StaticProvider {
 /// Resolver returning scripted answers in order, repeating the last.
 #[derive(Debug)]
 pub struct ScriptedResolver {
+    /// An empty answer is reported as a lookup failure.
     answers: Vec<Vec<IpAddr>>,
     pub calls: AtomicUsize,
 }
@@ -342,7 +385,12 @@ impl UpstreamResolver for ScriptedResolver {
     fn resolve<'a>(&'a self, _host: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let answer = self.answers[call.min(self.answers.len() - 1)].clone();
-        Box::pin(async move { Ok(answer) })
+        Box::pin(async move {
+            if answer.is_empty() {
+                return Err(io::Error::other("SERVFAIL"));
+            }
+            Ok(answer)
+        })
     }
 }
 
@@ -476,7 +524,8 @@ impl Session {
             verify_audit_log(&self.path).expect("audit chain must verify");
         }
         assert!(!raw.contains(SECRET), "real secret reached the audit log");
-        assert!(!raw.contains("bk_ph_v1_"), "placeholder reached the log");
+        let lowered = raw.to_ascii_lowercase();
+        assert!(!lowered.contains("bk_ph_v1_"), "placeholder in the log");
         let _ = std::fs::remove_file(&self.path);
         raw.lines()
             .map(|line| {

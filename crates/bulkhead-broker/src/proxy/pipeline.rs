@@ -1,5 +1,6 @@
 //! The seven-stage request pipeline (RFC-004 §2).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,7 +88,7 @@ struct Exchange<'a> {
 }
 
 impl Exchange<'_> {
-    async fn run(mut self, record: RequestRecord, body: Incoming) -> Response<ProxyBody> {
+    async fn run(mut self, mut record: RequestRecord, body: Incoming) -> Response<ProxyBody> {
         let shared = self.shared;
 
         // Stage 3: placeholder and metadata safety floor, ahead of policy so a
@@ -116,6 +117,7 @@ impl Exchange<'_> {
             Arc::clone(&shared.matcher),
             scan_limit,
             shared.limits.body_idle_timeout,
+            buffer_permit,
         );
         let mut preflight = match shared.lease.until_revoked(read).await {
             Err(_) => return revoked_response(shared, self.conn),
@@ -158,9 +160,9 @@ impl Exchange<'_> {
         };
 
         // The address floor is part of Stage 4: an origin that resolves to a
-        // blocked address must not consume budget. Plain resolution failures
-        // are retried, and accounted for, by the dial in Stage 7.
-        match shared.upstream.pin(&target.origin).await {
+        // blocked address must not consume budget. Stage 7 dials exactly the
+        // addresses validated here.
+        let addrs = match shared.upstream.pin(&target.origin).await {
             Err(UpstreamError::Blocked {
                 rule,
                 detail,
@@ -183,11 +185,19 @@ impl Exchange<'_> {
                 return self.deny(record, denied, rest).await;
             }
             Err(UpstreamError::Revoked) => return revoked_response(shared, self.conn),
-            Ok(_) | Err(_) => {}
-        }
+            Err(err) => {
+                // Policy allowed the request; the upstream is what failed.
+                let status = gateway_status(&err);
+                record.admit(verdict);
+                return self
+                    .bad_gateway(record, status, "upstream_unavailable", false)
+                    .await;
+            }
+            Ok(addrs) => addrs,
+        };
 
         // Stage 5: budgets.
-        self.forward(record, verdict, target, preflight, buffer_permit)
+        self.forward(record, verdict, target, &addrs, preflight)
             .await
     }
 
@@ -196,8 +206,8 @@ impl Exchange<'_> {
         mut record: RequestRecord,
         verdict: Decision,
         target: &Target,
+        addrs: &Arc<[SocketAddr]>,
         mut preflight: Preflight,
-        buffer_permit: Option<OwnedSemaphorePermit>,
     ) -> Response<ProxyBody> {
         let shared = self.shared;
         let class = self.canonical.meta.traffic_class;
@@ -277,7 +287,6 @@ impl Exchange<'_> {
             class,
             preflight,
             declared_len,
-            buffer_permit,
         );
         let mut request = Request::new(upload);
         *request.method_mut() = self.parts.method.clone();
@@ -287,7 +296,7 @@ impl Exchange<'_> {
         // Stage 7: forward. The connection task races this whole future against
         // revocation; dropping it commits `record` and retains `reservation`.
         record.mark_sent();
-        match shared.upstream.send(&target.origin, request).await {
+        match shared.upstream.send(&target.origin, addrs, request).await {
             Ok((response, sender)) => {
                 self.relay(record, reservation, target, response, sender)
                     .await
@@ -371,13 +380,13 @@ impl Exchange<'_> {
             return self.deny(record, incomplete(400), None).await;
         }
         let refunded = reservation.refund_on_transport_error();
-        let status = if matches!(err, UpstreamError::TimedOut) {
-            504
-        } else {
-            502
-        };
-        self.bad_gateway(record, status, "upstream_unavailable", refunded)
-            .await
+        self.bad_gateway(
+            record,
+            gateway_status(err),
+            "upstream_unavailable",
+            refunded,
+        )
+        .await
     }
 
     /// Evaluates policy over the canonical request, failing closed.
@@ -463,7 +472,7 @@ impl Exchange<'_> {
         };
         let meta = OpenAiRequestMeta::from_headers(headers);
         if let Some(rewritten) =
-            maybe_inject_openai_stream_usage(policy, route.usage_format, &meta, &body)
+            maybe_inject_openai_stream_usage(policy, route.usage_format, &meta, body)
         {
             preflight.replace(rewritten);
         }
@@ -598,6 +607,14 @@ pub(crate) fn credential_value(
     let mut value = HeaderValue::from_str(&raw).map_err(|_| CredentialUnavailable::Provider)?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+const fn gateway_status(err: &UpstreamError) -> u16 {
+    if matches!(err, UpstreamError::TimedOut) {
+        504
+    } else {
+        502
+    }
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {

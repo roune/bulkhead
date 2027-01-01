@@ -28,7 +28,7 @@ use tokio_util::sync::WaitForCancellationFutureOwned;
 use super::Shared;
 use super::canonical::placeholder_tripwire;
 use super::record::{RequestFlags, RequestRecord};
-use crate::canary::{CanaryHit, PlaceholderMatcher, RollingScanner};
+use crate::canary::{CanaryHit, PlaceholderMatcher, RollingScanner, ScannedPrefix};
 use crate::upstream::Origin;
 use crate::usage::PassiveUsageTee;
 
@@ -48,18 +48,41 @@ pub(crate) enum BodyAbort {
     Client,
     #[error("upstream response failed")]
     Upstream,
+    #[error("exchange already settled")]
+    Settled,
 }
 
 // ---------------------------------------------------------------------------
 // Pre-flight
 // ---------------------------------------------------------------------------
 
+/// Replay granularity, so the upstream connection never buffers more than a few
+/// slices of the prefix at a time.
+const REPLAY_SLICE: usize = 64 * 1024;
+
+/// Buffered bytes that hold their share of the buffer pool until dropped, even
+/// after they have been handed to the upstream connection.
+struct Charged {
+    bytes: Vec<u8>,
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl AsRef<[u8]> for Charged {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Result of scanning the head of a request body.
 #[derive(Debug)]
 pub(crate) struct Preflight {
-    chunks: VecDeque<Bytes>,
+    /// Scanned prefix, in one allocation.
+    head: Vec<u8>,
+    /// Scanned remainder of the frame that filled the prefix.
+    extra: VecDeque<Bytes>,
     scanner: RollingScanner,
     buffered: u64,
+    permit: Option<Arc<OwnedSemaphorePermit>>,
     /// Unread remainder, or `None` once the body ended.
     pub(crate) rest: Option<Incoming>,
 }
@@ -83,42 +106,33 @@ impl Preflight {
         matcher: Arc<PlaceholderMatcher>,
         limit: u64,
         idle: Duration,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Self, (PreflightError, Incoming)> {
-        let target = limit + matcher.overlap().max(1) as u64;
-        let mut chunks = VecDeque::new();
+        let window = limit.saturating_add(matcher.overlap().max(1) as u64);
+        let capacity = body.size_hint().exact().map_or(window, |n| n.min(window));
+        let capacity = usize::try_from(capacity).unwrap_or(usize::MAX);
+        let mut prefix = ScannedPrefix::with_capacity(Arc::clone(&matcher), capacity);
         let mut buffered = 0u64;
-        let mut scanner = RollingScanner::new(Arc::clone(&matcher));
-        while buffered < target {
-            // Known-length bodies report their end without another poll.
-            if body.is_end_stream() {
-                scanner.finish(&mut chunks);
-                return Ok(Self {
-                    chunks,
-                    scanner,
-                    buffered,
-                    rest: None,
-                });
-            }
+        let mut overflow = Bytes::new();
+        // Known-length bodies report their end without another poll.
+        let mut ended = body.is_end_stream();
+        while !ended && !prefix.is_full() {
             let frame = match tokio::time::timeout(idle, body.frame()).await {
                 Err(_) => return Err((PreflightError::TimedOut, body)),
                 Ok(Some(Err(_))) => return Err((PreflightError::Client, body)),
                 Ok(Some(Ok(frame))) => frame,
                 Ok(None) => {
-                    scanner.finish(&mut chunks);
-                    return Ok(Self {
-                        chunks,
-                        scanner,
-                        buffered,
-                        rest: None,
-                    });
+                    ended = true;
+                    break;
                 }
             };
             match frame.into_data() {
-                Ok(data) => {
+                Ok(mut data) => {
                     buffered += data.len() as u64;
-                    if let Err(hit) = scanner.push(data, &mut chunks) {
+                    if let Err(hit) = prefix.fill(&mut data) {
                         return Err((PreflightError::Canary(hit), body));
                     }
+                    overflow = data;
                 }
                 Err(frame) => {
                     if let Some(hit) = scan_trailers(&matcher, &frame) {
@@ -126,12 +140,29 @@ impl Preflight {
                     }
                 }
             }
+            ended = body.is_end_stream();
+        }
+        let mut extra = VecDeque::new();
+        let (head, mut scanner) = if ended && overflow.is_empty() {
+            prefix.finish()
+        } else {
+            prefix.split()
+        };
+        if !overflow.is_empty() {
+            if let Err(hit) = scanner.push(overflow, &mut extra) {
+                return Err((PreflightError::Canary(hit), body));
+            }
+        }
+        if ended {
+            scanner.finish(&mut extra);
         }
         Ok(Self {
-            chunks,
+            head,
+            extra,
             scanner,
             buffered,
-            rest: Some(body),
+            permit: permit.map(Arc::new),
+            rest: (!ended).then_some(body),
         })
     }
 
@@ -144,17 +175,32 @@ impl Preflight {
         self.buffered > limit
     }
 
-    /// Contiguous copy of a fully buffered body.
-    pub(crate) fn complete_body(&self) -> Option<Vec<u8>> {
-        self.rest
-            .is_none()
-            .then(|| self.chunks.iter().flatten().copied().collect())
+    /// The whole body, if it ended within the prefix.
+    pub(crate) fn complete_body(&self) -> Option<&[u8]> {
+        (self.rest.is_none() && self.extra.is_empty()).then_some(&self.head)
     }
 
     /// Replaces a fully buffered body.
     pub(crate) fn replace(&mut self, body: Vec<u8>) {
         self.buffered = body.len() as u64;
-        self.chunks = VecDeque::from([Bytes::from(body)]);
+        self.head = body;
+    }
+
+    /// Scanned bytes in order, charged to the buffer pool while they live.
+    fn into_queue(self) -> (VecDeque<Bytes>, RollingScanner, Option<Incoming>) {
+        let mut queue = self.extra;
+        let mut head = Bytes::from_owner(Charged {
+            bytes: self.head,
+            _permit: self.permit,
+        });
+        let mut slices = Vec::with_capacity(head.len() / REPLAY_SLICE + 1);
+        while !head.is_empty() {
+            slices.push(head.split_to(REPLAY_SLICE.min(head.len())));
+        }
+        for slice in slices.into_iter().rev() {
+            queue.push_front(slice);
+        }
+        (queue, self.scanner, self.rest)
     }
 }
 
@@ -198,8 +244,6 @@ pub(crate) struct UploadBody {
     rest: Option<Incoming>,
     /// Bytes still owed to the upstream, when the total is known.
     remaining: Option<u64>,
-    /// Buffer budget held until the pre-flight prefix has been replayed.
-    buffer_permit: Option<OwnedSemaphorePermit>,
     cancelled: Cancelled,
     aborted: bool,
 }
@@ -220,19 +264,18 @@ impl UploadBody {
         class: TrafficClass,
         preflight: Preflight,
         declared_len: Option<u64>,
-        buffer_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let remaining = preflight.complete_len().or(declared_len);
+        let (queue, scanner, rest) = preflight.into_queue();
         let cancelled = shared.lease.cancelled_owned();
         let body = Self {
             shared,
             flags,
             class,
-            queue: preflight.chunks,
-            scanner: preflight.scanner,
-            rest: preflight.rest,
+            queue,
+            scanner,
+            rest,
             remaining,
-            buffer_permit,
             cancelled,
             aborted: false,
         };
@@ -246,6 +289,7 @@ impl UploadBody {
         self.aborted = true;
         self.queue.clear();
         self.rest = None;
+        self.flags.end_upload();
         Poll::Ready(Some(Err(why)))
     }
 
@@ -283,7 +327,9 @@ impl UploadBody {
         if self.shared.lease.is_revoked() {
             return self.abort(BodyAbort::Revoked);
         }
-        self.flags.add_egress(len);
+        if !self.flags.add_egress(len) {
+            return self.abort(BodyAbort::Settled);
+        }
         if let Some(remaining) = &mut self.remaining {
             *remaining = remaining.saturating_sub(len);
         }
@@ -291,6 +337,12 @@ impl UploadBody {
             self.flags.finish_upload();
         }
         Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+}
+
+impl Drop for UploadBody {
+    fn drop(&mut self) {
+        self.flags.end_upload();
     }
 }
 
@@ -313,7 +365,6 @@ impl Body for UploadBody {
             if let Some(chunk) = this.queue.pop_front() {
                 return this.emit(chunk);
             }
-            this.buffer_permit = None;
             let Some(rest) = this.rest.as_mut() else {
                 this.flags.finish_upload();
                 return Poll::Ready(None);
@@ -488,7 +539,7 @@ impl MeteredBody {
                 );
         }
         let reusable = complete && record.flags.upload_complete();
-        drop(record);
+        record.settle();
         if hard_stop {
             self.shared
                 .lease

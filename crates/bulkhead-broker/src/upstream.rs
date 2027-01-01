@@ -6,7 +6,8 @@
 //! is refused, and the TCP dial targets those exact addresses, so nothing is
 //! resolved again between the check and the connect. If every pinned address
 //! stops accepting connections the pin is dropped, and the next request
-//! resolves and validates afresh.
+//! resolves and validates afresh. Callers pass the addresses they validated to
+//! the send, which never resolves by itself.
 //!
 //! Pooled connections run behind `GatedIo` and are driven by tasks bound to
 //! the lease's `stream_token`: revocation closes them and refuses any write
@@ -310,13 +311,15 @@ where
         self.bounded(self.timeouts.connect, work).await?
     }
 
-    /// Sends `request` to `origin` over a pooled or freshly dialed connection.
+    /// Sends `request` to `origin` over a pooled connection, or one dialed to
+    /// `addrs` as returned by [`Self::pin`].
     ///
     /// The returned sender must be handed back through [`Self::check_in`] once
     /// the exchange has fully completed, or dropped to close the connection.
     pub(crate) async fn send(
         &self,
         origin: &Origin,
+        addrs: &Arc<[SocketAddr]>,
         mut request: Request<B>,
     ) -> Result<(Response<Incoming>, SendRequest<B>), UpstreamError> {
         let mut pooled = self.check_out(origin).await?;
@@ -324,7 +327,7 @@ where
             let reused = pooled.is_some();
             let mut sender = match pooled.take() {
                 Some(sender) => sender,
-                None => self.dial(origin).await?,
+                None => self.dial(origin, addrs).await?,
             };
             let attempt = self
                 .bounded(
@@ -382,8 +385,11 @@ where
         }
     }
 
-    async fn dial(&self, origin: &Origin) -> Result<SendRequest<B>, UpstreamError> {
-        let addrs = self.pin(origin).await?;
+    async fn dial(
+        &self,
+        origin: &Origin,
+        addrs: &Arc<[SocketAddr]>,
+    ) -> Result<SendRequest<B>, UpstreamError> {
         let mut last = UpstreamError::Connect("no pinned address".to_owned());
         for &addr in addrs.iter() {
             match self
@@ -397,7 +403,7 @@ where
         }
         // Every pinned address failed; allow a fresh, re-validated resolution.
         let mut pinned = self.origin_state(origin)?.pinned.lock().await;
-        if pinned.as_ref().is_some_and(|p| Arc::ptr_eq(p, &addrs)) {
+        if pinned.as_ref().is_some_and(|p| Arc::ptr_eq(p, addrs)) {
             *pinned = None;
         }
         Err(last)

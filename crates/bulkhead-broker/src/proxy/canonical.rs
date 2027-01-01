@@ -125,6 +125,8 @@ pub(crate) struct Canonical<'p> {
     pub(crate) meta: RequestMeta,
     pub(crate) target: Option<&'p Target>,
     pub(crate) route: Option<&'p RouteConfig>,
+    /// Method as persisted in audit records.
+    pub(crate) audit_method: HttpMethod,
     /// Path as persisted in audit records (redacted and length-bounded).
     pub(crate) audit_path: String,
     /// Host as persisted in audit records.
@@ -176,6 +178,15 @@ pub(crate) fn canonicalize<'p>(
         Some(t) if host_valid => (t.origin.host().to_owned(), Some(t.origin.port())),
         _ => (claimed_host, None),
     };
+    // A method is an arbitrary token, so it can carry a placeholder too. Its
+    // replacement must itself be a token for the record to parse back.
+    let audit_method = match &method {
+        HttpMethod::Other(raw) if matcher.find(raw.as_bytes()).is_some() => {
+            HttpMethod::Other("REDACTED".to_owned())
+        }
+        HttpMethod::Other(raw) => HttpMethod::Other(bounded(raw.clone())),
+        known => known.clone(),
+    };
     let audit_host = bounded(matcher.redact(&host));
     // Encoded placeholders survive normalization only when the path is invalid.
     let audit_path = if matcher.find(&percent_decode(upstream_path)).is_some() {
@@ -202,6 +213,7 @@ pub(crate) fn canonicalize<'p>(
         meta,
         target,
         route,
+        audit_method,
         audit_path,
         audit_host,
     }
@@ -212,7 +224,7 @@ impl Canonical<'_> {
         self.meta.endpoint_role
     }
 
-    /// Scans the URI and headers, then validates the placeholder on credentialed
+    /// Scans the method, URI, and headers, then validates the placeholder on credentialed
     /// targets, recording the result in [`RequestMeta`] for the policy engine.
     ///
     /// Returns a tripwire if a placeholder appears anywhere other than its own
@@ -224,6 +236,13 @@ impl Canonical<'_> {
         matcher: &PlaceholderMatcher,
         lease: &SessionLease,
     ) -> Result<Option<Decision>, LeaseRevoked> {
+        if let Some(hit) = matcher.find(parts.method.as_str().as_bytes()) {
+            return Ok(Some(self.misplaced(
+                policy,
+                &hit.slot,
+                "the request method",
+            )));
+        }
         let uri = parts.uri.to_string();
         let uri_hit = matcher
             .find(uri.as_bytes())

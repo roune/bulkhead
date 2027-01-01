@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use bulkhead_core::{
     AuditError, AuditEvent, AuditEventKind, AuditSink, CredentialError, CredentialProvider,
     CredentialRequest, CredentialSlot, Durability, FrictionSummary, PlaceholderToken, PolicyMode,
-    RunId, SessionId, TrafficClass, TrafficClassSummary,
+    RevocationReason, RunId, SessionId, TrafficClass, TrafficClassSummary,
 };
 use bulkhead_policy::{BudgetManager, CompiledPolicy, CredentialConfig};
 use bulkhead_watch::audit::utc_timestamp_ms;
@@ -56,6 +56,8 @@ use crate::usage::UsageTapLimits;
 
 /// Largest request head, and largest single read, accepted from a client.
 const MAX_HEAD_BYTES: usize = 128 * 1024;
+/// How often an idle session checks that its audit sink still accepts writes.
+const AUDIT_HEALTH_INTERVAL: Duration = Duration::from_millis(50);
 /// Floor for the memory shared by all concurrent pre-flight buffers.
 const MIN_BUFFER_POOL_BYTES: u64 = 64 * 1024 * 1024;
 /// Dynamic credentials are renewed this long before they expire.
@@ -257,10 +259,23 @@ impl Shared {
     }
 
     async fn revoke_provider_sessions(&self) {
-        for provider in &self.providers {
-            let revoke = provider.revoke_session(self.session_id.clone());
-            let _ = tokio::time::timeout(self.limits.credential_timeout, revoke).await;
-        }
+        revoke_sessions(
+            &self.providers,
+            &self.session_id,
+            self.limits.credential_timeout,
+        )
+        .await;
+    }
+}
+
+async fn revoke_sessions(
+    providers: &[Arc<dyn CredentialProvider>],
+    session_id: &SessionId,
+    timeout: Duration,
+) {
+    for provider in providers {
+        let revoke = provider.revoke_session(session_id.clone());
+        let _ = tokio::time::timeout(timeout, revoke).await;
     }
 }
 
@@ -317,7 +332,26 @@ impl fmt::Debug for ReverseProxy {
 impl ReverseProxy {
     /// Resolves credentials, mints placeholders, binds a loopback listener, and
     /// starts serving on the current Tokio runtime.
+    ///
+    /// If startup fails, provider leases vended along the way are released.
     pub async fn start(config: ReverseProxyConfig) -> Result<Self, ProxyStartError> {
+        let session_id = config.lease.session_id().clone();
+        if config.run_id.session_id() != session_id {
+            return Err(ProxyStartError::SessionMismatch);
+        }
+        let providers = config.providers.clone();
+        let timeout = config.limits.credential_timeout;
+        let started = Self::launch(config, session_id.clone()).await;
+        if started.is_err() {
+            revoke_sessions(&providers, &session_id, timeout).await;
+        }
+        started
+    }
+
+    async fn launch(
+        config: ReverseProxyConfig,
+        session_id: SessionId,
+    ) -> Result<Self, ProxyStartError> {
         let ReverseProxyConfig {
             run_id,
             lease,
@@ -330,10 +364,6 @@ impl ReverseProxy {
             port,
             limits,
         } = config;
-        let session_id = lease.session_id().clone();
-        if run_id.session_id() != session_id {
-            return Err(ProxyStartError::SessionMismatch);
-        }
         let crypto = |e: rustls::Error| ProxyStartError::Crypto(e.to_string());
         let tls = match tls {
             Some(tls) => tls,
@@ -418,6 +448,7 @@ impl ReverseProxy {
             .tasks
             .spawn(accept_loop(Arc::clone(&shared), listener));
         shared.tasks.spawn(record_revocation(Arc::clone(&shared)));
+        shared.tasks.spawn(watch_audit_health(Arc::clone(&shared)));
         Ok(Self { shared })
     }
 
@@ -552,6 +583,23 @@ async fn serve_connection(
         () = token.cancelled() => {}
         () = shared.shutdown.cancelled() => {}
         _ = connection => {}
+    }
+}
+
+/// Revokes the session if the audit sink faults while no request is there to
+/// notice. [`SessionLease::bind_audit_faults`] reacts without this delay, but a
+/// caller-supplied sink cannot be checked for it.
+async fn watch_audit_health(shared: Arc<Shared>) {
+    let watch = async {
+        while shared.audit.is_healthy() {
+            tokio::time::sleep(AUDIT_HEALTH_INTERVAL).await;
+        }
+        shared.lease.revoke_now(RevocationReason::AuditFailed);
+    };
+    tokio::select! {
+        biased;
+        () = shared.shutdown.cancelled() => {}
+        _ = shared.lease.until_revoked(watch) => {}
     }
 }
 
