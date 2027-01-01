@@ -78,6 +78,9 @@ impl ChildCommand {
     }
 
     /// Creates a command that also joins `cgroup` before running `program`.
+    ///
+    /// A `/bin/sh` shim does the joining, and may add variables of its own to
+    /// the environment, such as `PWD`.
     #[must_use]
     pub fn in_cgroup(program: impl AsRef<OsStr>, cgroup: CgroupV2) -> Self {
         let mut command = Command::new("/bin/sh");
@@ -290,14 +293,16 @@ pub(crate) fn pid_group_has_live_members(pid: u32) -> bool {
 }
 
 fn group_has_live_members(pgid: Pid) -> bool {
-    if test_kill_process_group(pgid) == Err(Errno::SRCH) {
+    let exists = || test_kill_process_group(pgid) != Err(Errno::SRCH);
+    if !exists() {
         return false;
     }
     // Orphans stay in the group as zombies until init reaps them, and a minimal
     // container's init may never do so.
     #[cfg(target_os = "linux")]
     {
-        proc_group_has_live_members(pgid)
+        // Seeing no member proves nothing: `hidepid` conceals other users'.
+        proc_group_has_live_members(pgid).unwrap_or_else(exists)
     }
     // macOS cannot tell those zombies from members owned by another user: both
     // give `EPERM`. Report survivors rather than claim an unproven kill.
@@ -307,40 +312,33 @@ fn group_has_live_members(pgid: Pid) -> bool {
     }
 }
 
+/// Scans `/proc` for members of the group: `None` if it shows none at all.
 #[cfg(target_os = "linux")]
-fn proc_group_has_live_members(pgid: Pid) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return true;
-    };
+fn proc_group_has_live_members(pgid: Pid) -> Option<bool> {
     let pgid = pgid.as_raw_nonzero().get().to_string();
-    entries.flatten().any(|entry| {
-        let is_pid = entry
-            .file_name()
-            .as_encoded_bytes()
-            .iter()
-            .all(u8::is_ascii_digit);
-        if !is_pid {
-            return false;
-        }
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            return false;
-        };
-        stat_is_live_member(&String::from_utf8_lossy(&stat), &pgid)
-    })
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+        })
+        .filter_map(|entry| std::fs::read(entry.path().join("stat")).ok())
+        .filter_map(|stat| stat_is_live_member(&String::from_utf8_lossy(&stat), &pgid))
+        .max()
 }
 
 /// Parses `/proc/<pid>/stat`: `pid (comm) state ppid pgrp ... num_threads ...`.
+/// `None` if the process is not in the group.
 #[cfg(any(target_os = "linux", test))]
-fn stat_is_live_member(stat: &str, pgid: &str) -> bool {
+fn stat_is_live_member(stat: &str, pgid: &str) -> Option<bool> {
     // `comm` is chosen by the process and may itself contain `) `.
-    let Some((_, fields)) = stat.rsplit_once(") ") else {
-        return false;
-    };
+    let (_, fields) = stat.rsplit_once(") ")?;
     let fields: Vec<&str> = fields.split(' ').collect();
     if fields.get(2) != Some(&pgid) {
-        return false;
+        return None;
     }
-    match fields[0] {
+    Some(match fields[0] {
         "X" => false,
         // A process whose main thread has exited shows `Z` while its other
         // threads keep running.
@@ -348,7 +346,7 @@ fn stat_is_live_member(stat: &str, pgid: &str) -> bool {
             .get(17)
             .is_none_or(|threads| *threads != "1" && *threads != "0"),
         _ => true,
-    }
+    })
 }
 
 fn ignore_gone(result: Result<(), Errno>) -> Result<(), Errno> {
@@ -471,12 +469,12 @@ mod tests {
             format!("7 ({comm}) {state} 1 {pgid} 42 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 99")
         };
         for (line, live) in [
-            (stat("sleep", "S", 42, 1), true),
-            (stat("sleep", "Z", 42, 1), false),
-            (stat("sleep", "X", 42, 0), false),
-            (stat("worker", "Z", 42, 2), true),
-            (stat("a) Z 1 9", "R", 42, 1), true),
-            (stat("sleep", "S", 43, 1), false),
+            (stat("sleep", "S", 42, 1), Some(true)),
+            (stat("sleep", "Z", 42, 1), Some(false)),
+            (stat("sleep", "X", 42, 0), Some(false)),
+            (stat("worker", "Z", 42, 2), Some(true)),
+            (stat("a) Z 1 9", "R", 42, 1), Some(true)),
+            (stat("sleep", "S", 43, 1), None),
         ] {
             assert_eq!(stat_is_live_member(&line, "42"), live, "{line}");
         }
@@ -491,7 +489,10 @@ mod tests {
         // Threads come and go while tests run, so only check plausibility.
         assert!(status.contains("Threads:"));
         assert!(fields[17].parse::<u32>().unwrap() >= 2);
-        assert!(stat_is_live_member(&stat, fields[2]));
+        assert_eq!(stat_is_live_member(&stat, fields[2]), Some(true));
+        // No such group: pid_max is at most 2^22.
+        let absent = Pid::from_raw(i32::MAX).unwrap();
+        assert_eq!(proc_group_has_live_members(absent), None);
     }
 
     #[tokio::test]
@@ -501,5 +502,22 @@ mod tests {
         child.kill().await.unwrap();
         assert_eq!(child.wait().await.unwrap(), first);
         assert_eq!(first.exit_code, Some(0));
+        assert!(*child.shared.lock());
+    }
+
+    /// Once the leader is reaped its ID can belong to a stranger.
+    #[tokio::test]
+    async fn kill_after_exit_spares_a_process_that_got_the_same_id() {
+        let mut command = ChildCommand::new("/bin/sleep");
+        command.command_mut().arg("300");
+        let stranger = command.spawn().unwrap();
+        let exited = Shared {
+            pid: stranger.shared.pid,
+            cgroup: None,
+            leader_exited: Mutex::new(true),
+        };
+        exited.kill().unwrap();
+        let wait = tokio::time::timeout(Duration::from_millis(200), stranger.wait());
+        assert!(wait.await.is_err(), "stranger was killed");
     }
 }

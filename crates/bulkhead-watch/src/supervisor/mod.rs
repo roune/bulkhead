@@ -196,7 +196,8 @@ impl Supervisor {
     ///
     /// An adapter's exit status is not taken as proof that the tree is gone. If
     /// [`SandboxHandle::pid`] still names a populated process group, the run
-    /// ends as [`TerminationReason::RuntimeError`] with no `ProcessKilled`.
+    /// ends as [`TerminationReason::RuntimeError`] with no `ProcessKilled`. For
+    /// a sandbox without a host PID, the exit status is the only evidence.
     ///
     /// Nothing stops other holders of the sink from logging after the final
     /// `SessionFinished` record. When an agent exits by itself, requests still
@@ -298,6 +299,7 @@ impl Supervisor {
             phase2: None,
             teardown: None,
             logged_phase1: None,
+            root_pid: None,
         };
 
         session
@@ -312,7 +314,7 @@ impl Supervisor {
             })
             .await;
         if session.audit_error.is_some() {
-            let revocation = self.kill_switch.revocation();
+            let revocation = self.settled_revocation().await;
             return session.report(TerminationReason::ConfigError, None, revocation);
         }
 
@@ -334,12 +336,20 @@ impl Supervisor {
             }
         };
         let handle = handle.as_ref();
+        // Read now: an adapter may forget the PID once it has reaped the root.
+        match no_panic(async { handle.pid() }).await {
+            Some(pid) => session.root_pid = pid,
+            None => {
+                session.runtime_error = Some(adapter_panicked());
+                self.revoke(RevocationReason::RuntimeError).await;
+            }
+        }
 
         let exited = match no_panic(self.watch(handle, deadline)).await {
             Some(None) => None,
             Some(Some(Ok(exit))) => {
                 session.sandbox_exit = Some(exit);
-                let gone = group_gone(handle).await;
+                let gone = group_gone(session.root_pid).await;
                 // Kept even if the survivors exit later: they were not killed.
                 session.runtime_error = gone.clone().err();
                 Some(gone)
@@ -358,6 +368,13 @@ impl Supervisor {
     async fn revoke(&self, reason: RevocationReason) {
         self.kill_switch.trigger_detached(reason);
         self.kill_switch.triggered().await;
+    }
+
+    /// The revocation, if any, once its hook has had time to return.
+    async fn settled_revocation(&self) -> Option<Revocation> {
+        self.kill_switch.revocation()?;
+        let _ = timeout(LATE_HOOK_DEADLINE, self.kill_switch.phase1_done()).await;
+        self.kill_switch.revocation()
     }
 
     /// Waits for the sandbox to exit by itself (`Some`) or for the kill switch
@@ -415,6 +432,8 @@ struct Session<'a> {
     teardown: Option<Duration>,
     /// Phase 1 duration as submitted in `SessionRevoked`.
     logged_phase1: Option<Duration>,
+    /// Host PID of the sandbox root, as of launch.
+    root_pid: Option<u32>,
 }
 
 impl Session<'_> {
@@ -474,7 +493,7 @@ impl Session<'_> {
         // decide this: a wired sink has triggered it by now.
         if self.audit_error.is_some() && cause.is_none() {
             self.revoke_on_audit_failure().await;
-            let revocation = self.sup.kill_switch.revocation();
+            let revocation = self.sup.settled_revocation().await;
             return self.report(TerminationReason::AuditFailClosed, None, revocation);
         }
         // Report Phase 1 exactly as logged, even if the hook returned since.
@@ -507,19 +526,11 @@ impl Session<'_> {
         let mut killed = false;
         if let Some(handle) = handle {
             let phase2_start = Instant::now();
-            let exited = match no_panic(kill_until_gone(handle)).await {
-                Some(exited) => exited,
-                None => {
-                    // `wait` may have panicked before the kill was sent.
-                    let _ = timeout(KILL_RETRY, no_panic(async { handle.kill().await })).await;
-                    Err(adapter_panicked())
+            let gone = match kill_until_gone(handle).await {
+                Ok(exit) => {
+                    self.sandbox_exit = Some(exit);
+                    group_gone(self.root_pid).await
                 }
-            };
-            if let Ok(exit) = exited {
-                self.sandbox_exit = Some(exit);
-            }
-            let gone = match exited {
-                Ok(_) => group_gone(handle).await,
                 Err(err) => Err(err),
             };
             match gone {
@@ -648,8 +659,8 @@ impl Session<'_> {
 ///
 /// An adapter may stop tracking the tree once the root has exited, and then
 /// report success while background children are still running.
-async fn group_gone(handle: &dyn SandboxHandle) -> Result<(), RuntimeError> {
-    let Some(pid) = handle.pid() else {
+async fn group_gone(root_pid: Option<u32>) -> Result<(), RuntimeError> {
+    let Some(pid) = root_pid else {
         return Ok(());
     };
     let deadline = Instant::now() + GROUP_EXIT_DEADLINE;
@@ -707,30 +718,50 @@ fn classify_exit(exit: SandboxExit) -> (TerminationReason, Option<i32>) {
 }
 
 /// Kills repeatedly until the sandbox reports its exit.
+///
+/// If `wait` fails or panics there is no exit to hear of, so the kill is driven
+/// until one attempt succeeds. That still returns the `wait` failure: a kill
+/// that was delivered is not a confirmed one.
 async fn kill_until_gone(handle: &dyn SandboxHandle) -> Result<SandboxExit, RuntimeError> {
+    let attempt = || no_panic(async { handle.kill().await });
     let deadline = Instant::now() + TEARDOWN_DEADLINE;
-    let mut exited = handle.wait();
-    let mut kill = handle.kill();
+    let mut exited = pin!(no_panic(async { handle.wait().await }));
+    let mut kill = pin!(attempt());
     let mut kill_pending = true;
-    let mut last_error = None;
+    let mut delivered = false;
+    let mut kill_error = None;
+    let mut wait_error = None;
     loop {
+        if delivered {
+            if let Some(err) = wait_error {
+                return Err(err);
+            }
+        }
         tokio::select! {
             biased;
             result = &mut kill, if kill_pending => {
                 kill_pending = false;
-                last_error = result.err();
+                match result.unwrap_or_else(|| Err(adapter_panicked())) {
+                    Ok(()) => delivered = true,
+                    Err(err) => kill_error = Some(err),
+                }
             }
-            exit = &mut exited => return exit,
+            exit = &mut exited, if wait_error.is_none() => {
+                match exit.unwrap_or_else(|| Err(adapter_panicked())) {
+                    Ok(exit) => return Ok(exit),
+                    Err(err) => wait_error = Some(err),
+                }
+            }
             () = sleep(KILL_RETRY) => {
                 if Instant::now() >= deadline {
-                    return Err(last_error.unwrap_or_else(|| {
+                    return Err(kill_error.or(wait_error).unwrap_or_else(|| {
                         RuntimeError::TerminationFailed(format!(
                             "sandbox still running {TEARDOWN_DEADLINE:?} after SIGKILL"
                         ))
                     }));
                 }
                 if !kill_pending {
-                    kill = handle.kill();
+                    kill.set(attempt());
                     kill_pending = true;
                 }
             }

@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -564,8 +565,9 @@ impl TurnActivity {
             _ => state.pending.push_back(transition),
         }
         // Anything left over blocks the next turn and is written by
-        // `flush_transitions` at shutdown.
-        let _ = self.drain_pending(state);
+        // `flush_transitions` at shutdown. A sink panic must not escape either:
+        // spans emit from `drop`, where it could abort the process.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.drain_pending(state)));
     }
 }
 

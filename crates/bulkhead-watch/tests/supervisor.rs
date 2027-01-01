@@ -5,7 +5,7 @@
 mod common;
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -325,7 +325,7 @@ async fn lost_final_record_fails_closed() {
     for wired in [true, false] {
         for script in ["exit 0", "exit 7"] {
             let dir = TestDir::new("final");
-            let switch = KillSwitch::new(|_| {});
+            let switch = KillSwitch::new(|_| std::thread::sleep(Duration::from_millis(20)));
             let (sink, _) = hooked_sink(wired.then_some(&switch), |last| {
                 if last.contains("session_finished") {
                     return Err(io::Error::other("ENOSPC"));
@@ -340,10 +340,10 @@ async fn lost_final_record_fails_closed() {
                 (TerminationReason::AuditFailClosed, 121),
                 "wired={wired} {script}"
             );
-            assert_eq!(
-                report.revocation.unwrap().reason,
-                RevocationReason::AuditFailed
-            );
+            let revocation = report.revocation.unwrap();
+            assert_eq!(revocation.reason, RevocationReason::AuditFailed);
+            // The lease is revoked by the time the caller hears back.
+            assert!(revocation.phase1.is_some(), "wired={wired} {script}");
         }
     }
 }
@@ -489,56 +489,82 @@ async fn panicking_launch_is_revoked_and_audited() {
     );
 }
 
-/// Adapter whose `wait` panics and whose drop does nothing.
-struct PanickingWait(Arc<SupervisedChild>);
+/// Adapter that loses track of its sandbox: `wait` fails or panics. The first
+/// `kill` fails too, and later ones take `kill_delay`. Dropping it does nothing.
+struct BrokenWait {
+    child: Arc<SupervisedChild>,
+    panics: bool,
+    kill_delay: Duration,
+    kills: AtomicU32,
+}
 
-impl SandboxHandle for PanickingWait {
+impl SandboxHandle for BrokenWait {
     fn pid(&self) -> Option<u32> {
-        self.0.pid()
+        self.child.pid()
     }
 
     fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
-        self.0.kill()
+        Box::pin(async {
+            if self.kills.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(RuntimeError::TerminationFailed("busy".to_owned()));
+            }
+            tokio::time::sleep(self.kill_delay).await;
+            self.child.kill().await
+        })
     }
 
     fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
-        panic!("adapter bug")
+        assert!(!self.panics, "adapter bug");
+        Box::pin(async { Err(RuntimeError::WaitFailed("connection reset".to_owned())) })
     }
 }
 
+/// Losing the exit status must not cut the kill short, however long it takes.
 #[tokio::test]
-async fn panicking_adapter_is_revoked_then_killed() {
-    let dir = TestDir::new("wait-panic");
-    let log = dir.file("audit.jsonl");
-    let child = Arc::new(shell("exec sleep 300", &dir).spawn().unwrap());
-    let pid = i32::try_from(child.pid().unwrap()).unwrap();
-    let alive_at_revocation = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&alive_at_revocation);
-    let switch = KillSwitch::new(move |_| observed.store(is_alive(pid), Ordering::SeqCst));
-    let handle = PanickingWait(Arc::clone(&child));
-    let report = supervisor(open_sink(&log, &switch), &switch)
-        .run(session_start(), move || async move {
-            Ok(Box::new(handle) as Box<dyn SandboxHandle>)
-        })
-        .await;
-    assert!(alive_at_revocation.load(Ordering::SeqCst));
-    child.wait().await.unwrap();
-    assert!(!is_alive(pid));
-    assert_eq!(report.exit_code, 125);
-    // The kill was sent but never confirmed, so it is not recorded as done.
-    assert_eq!(
-        event_names(&verified_events(&log)),
-        ["started", "revoked", "finished"]
-    );
+async fn broken_wait_is_revoked_then_killed() {
+    for (panics, delay_ms) in [(false, 0), (false, 60), (true, 0), (true, 60)] {
+        let case = format!("panics={panics} delay={delay_ms}");
+        let dir = TestDir::new("broken-wait");
+        let log = dir.file("audit.jsonl");
+        let child = Arc::new(shell("exec sleep 300", &dir).spawn().unwrap());
+        let pid = i32::try_from(child.pid().unwrap()).unwrap();
+        let alive_at_revocation = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&alive_at_revocation);
+        let switch = KillSwitch::new(move |_| observed.store(is_alive(pid), Ordering::SeqCst));
+        let handle = BrokenWait {
+            child: Arc::clone(&child),
+            panics,
+            kill_delay: Duration::from_millis(delay_ms),
+            kills: AtomicU32::new(0),
+        };
+        let report = supervisor(open_sink(&log, &switch), &switch)
+            .run(session_start(), move || async move {
+                Ok(Box::new(handle) as Box<dyn SandboxHandle>)
+            })
+            .await;
+        assert!(alive_at_revocation.load(Ordering::SeqCst), "{case}");
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("kill never delivered: {case}"))
+            .unwrap();
+        assert_eq!(report.exit_code, 125, "{case}");
+        // The kill was sent but never confirmed, so it is not recorded as done.
+        assert_eq!(
+            event_names(&verified_events(&log)),
+            ["started", "revoked", "finished"],
+            "{case}"
+        );
+    }
 }
 
 /// Adapter that, like one that only tracks its root, reports an exit while the
-/// root's group still has members.
-struct RootOnly(Arc<SupervisedChild>);
+/// root's group still has members. Its PID is gone by then, as with
+/// `tokio::process::Child::id`.
+struct RootOnly(Arc<SupervisedChild>, AtomicBool);
 
 impl SandboxHandle for RootOnly {
     fn pid(&self) -> Option<u32> {
-        self.0.pid()
+        self.0.pid().filter(|_| !self.1.load(Ordering::SeqCst))
     }
 
     fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
@@ -547,6 +573,7 @@ impl SandboxHandle for RootOnly {
 
     fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
         Box::pin(async {
+            self.1.store(true, Ordering::SeqCst);
             Ok(SandboxExit {
                 exit_code: Some(0),
                 signal: None,
@@ -563,7 +590,7 @@ async fn surviving_group_is_never_recorded_as_killed() {
         let log = dir.file("audit.jsonl");
         let child = Arc::new(shell("exec sleep 300", &dir).spawn().unwrap());
         let switch = KillSwitch::new(|_| {});
-        let handle = RootOnly(Arc::clone(&child));
+        let handle = RootOnly(Arc::clone(&child), AtomicBool::new(false));
         let remote = switch.clone();
         let report = supervisor(open_sink(&log, &switch), &switch)
             .run(session_start(), move || async move {
@@ -592,11 +619,13 @@ async fn surviving_group_is_never_recorded_as_killed() {
 async fn survivors_that_exit_later_are_not_recorded_as_killed() {
     let dir = TestDir::new("late-exit");
     let log = dir.file("audit.jsonl");
-    let child = Arc::new(shell("exec sleep 0.7", &dir).spawn().unwrap());
+    // Outlives the first check (500 ms) but not the one after the kill. Started
+    // by `launch`, so that slow session setup does not eat into its run time.
+    let command = shell("exec sleep 0.75", &dir);
     let switch = KillSwitch::new(|_| {});
-    let handle = RootOnly(Arc::clone(&child));
     let report = supervisor(open_sink(&log, &switch), &switch)
         .run(session_start(), move || async move {
+            let handle = RootOnly(Arc::new(command.spawn()?), AtomicBool::new(false));
             Ok(Box::new(handle) as Box<dyn SandboxHandle>)
         })
         .await;
@@ -659,12 +688,16 @@ async fn hung_disk_does_not_withhold_the_report() {
 /// one fails the run.
 #[tokio::test]
 async fn interactive_transitions_are_flushed_before_the_final_record() {
-    for broken in [false, true] {
+    for (broken, panics) in [(false, false), (true, false), (true, true)] {
         let dir = TestDir::new("interactive");
         let (sink, log) = hooked_sink(None, |_| Ok(()));
         let fail = Arc::new(AtomicBool::new(false));
         let sink: Arc<dyn AuditSink> = if broken {
-            Arc::new(FailingTransitions(sink, Arc::clone(&fail)))
+            Arc::new(FailingTransitions {
+                inner: sink,
+                on: Arc::clone(&fail),
+                panics,
+            })
         } else {
             sink
         };
@@ -707,30 +740,36 @@ async fn interactive_transitions_are_flushed_before_the_final_record() {
     }
 }
 
-/// Once switched on, has no free slots and cannot write transitions.
-struct FailingTransitions(Arc<dyn AuditSink>, Arc<AtomicBool>);
+/// Once `on`, has no free slots (or panics when asked for one). Never writes
+/// transitions.
+struct FailingTransitions {
+    inner: Arc<dyn AuditSink>,
+    on: Arc<AtomicBool>,
+    panics: bool,
+}
 
 impl AuditSink for FailingTransitions {
     fn is_healthy(&self) -> bool {
-        self.0.is_healthy()
+        self.inner.is_healthy()
     }
 
     fn reserve(&self) -> Result<Box<dyn AuditPermit>, AuditError> {
-        if self.1.load(Ordering::SeqCst) {
+        if self.on.load(Ordering::SeqCst) {
+            assert!(!self.panics, "sink bug");
             return Err(AuditError::BufferSaturated);
         }
-        self.0.reserve()
+        self.inner.reserve()
     }
 
     fn record_and_wait(&self, event: AuditEvent) -> BoxFuture<'_, Result<u64, AuditError>> {
         if matches!(event.kind, AuditEventKind::TurnTransition { .. }) {
             return Box::pin(async { Err(AuditError::IoFailed("lost".to_owned())) });
         }
-        self.0.record_and_wait(event)
+        self.inner.record_and_wait(event)
     }
 
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditError>> {
-        self.0.flush()
+        self.inner.flush()
     }
 }
 
