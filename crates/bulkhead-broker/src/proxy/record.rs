@@ -364,3 +364,17 @@ impl Drop for RequestRecord {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_may_be_forwarded_once_the_byte_count_is_final() {
+        let flags = RequestFlags::default();
+        assert!(flags.add_egress(3));
+        assert_eq!(flags.close(), 3);
+        assert!(!flags.add_egress(4));
+        assert_eq!(flags.close(), 3);
+    }
+}

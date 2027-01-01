@@ -151,6 +151,8 @@ impl SessionLease {
     /// Revokes the session immediately, closing every connection.
     ///
     /// Idempotent: only the first call performs Phase 1 and returns `Some`.
+    /// `None` means another call won, and its Phase 1 may still be running;
+    /// await [`Self::revoked`] to know that it has finished.
     /// Safe to call from any thread, including outside a Tokio runtime.
     pub fn revoke_now(&self, reason: RevocationReason) -> Option<Revocation> {
         self.revoke(reason, None)
@@ -328,7 +330,7 @@ impl SessionLease {
     }
 
     /// Runs `f` over the live credential for `slot` while holding the table
-    /// lock, so the secret is never cloned out of zeroizing storage.
+    /// lock. `f` must not retain the secret beyond the header value it builds.
     pub(crate) fn with_credential<T>(
         &self,
         slot: &CredentialSlot,

@@ -23,6 +23,7 @@ use http::{Method, Uri};
 use crate::canary::{PlaceholderMatcher, percent_decode};
 use crate::lease::{LeaseRevoked, SessionLease};
 use crate::upstream::Origin;
+use crate::usage::ContentEncoding;
 
 /// Longest path or host persisted in an audit record, well inside the chain
 /// verifier's line limit.
@@ -397,13 +398,19 @@ pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
 /// Rewrites client headers into the upstream request's headers.
 ///
 /// `injected` is the real credential header; every client-supplied
-/// authentication header is removed before it is inserted.
+/// authentication header is removed before it is inserted. With `taps_usage`,
+/// the response may only use encodings the usage tap can read: the client must
+/// not be able to opt out of its token budget by asking for another.
 pub(crate) fn upstream_headers(
     mut headers: HeaderMap,
     target: &Target,
     injected: Option<HeaderValue>,
+    taps_usage: bool,
 ) -> HeaderMap {
     strip_connection_headers(&mut headers);
+    if taps_usage {
+        restrict_accept_encoding(&mut headers);
+    }
     headers.remove(header::CONTENT_LENGTH);
     headers.insert(header::HOST, target.host_header.clone());
     if let Some(cred) = &target.credential {
@@ -416,6 +423,28 @@ pub(crate) fn upstream_headers(
         }
     }
     headers
+}
+
+fn restrict_accept_encoding(headers: &mut HeaderMap) {
+    if !headers.contains_key(header::ACCEPT_ENCODING) {
+        return;
+    }
+    let readable: Vec<&str> = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|item| {
+            let coding = item.split(';').next().unwrap_or_default().trim();
+            !coding.is_empty() && ContentEncoding::parse_header(Some(coding)).is_ok()
+        })
+        .collect();
+    let value = HeaderValue::from_str(&readable.join(", "))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(HeaderValue::from_static("identity"));
+    headers.insert(header::ACCEPT_ENCODING, value);
 }
 
 /// Origin-form upstream URI: the canonical path plus the client's raw query.

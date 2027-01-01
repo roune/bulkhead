@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -305,6 +305,8 @@ pub struct VendingProvider {
     pub released: AtomicUsize,
     /// Slot that always fails to resolve.
     pub broken: Option<&'static str>,
+    /// Fails every resolution once set.
+    pub down: AtomicBool,
 }
 
 impl CredentialProvider for VendingProvider {
@@ -317,7 +319,7 @@ impl CredentialProvider for VendingProvider {
         req: CredentialRequest,
     ) -> BoxFuture<'_, Result<ResolvedCredential, CredentialError>> {
         Box::pin(async move {
-            if self.broken == Some(req.slot.as_str()) {
+            if self.broken == Some(req.slot.as_str()) || self.down.load(Ordering::SeqCst) {
                 return Err(CredentialError::ProviderUnavailable {
                     slot: req.slot.to_string(),
                     detail: "scripted failure".to_owned(),

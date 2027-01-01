@@ -655,3 +655,43 @@ pub(crate) fn usage_tee(
         shared.tap_limits,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn buffered_bytes_are_charged_until_the_last_slice_is_gone() {
+        let matcher = Arc::new(PlaceholderMatcher::new(std::iter::empty()).unwrap());
+        let pool = Arc::new(Semaphore::new(200));
+        let preflight = Preflight {
+            head: (0..200 * 1024).map(|i| (i % 251) as u8).collect(),
+            extra: VecDeque::from([Bytes::from_static(b"tail")]),
+            scanner: RollingScanner::new(matcher),
+            buffered: 200 * 1024 + 4,
+            permit: Arc::clone(&pool)
+                .try_acquire_many_owned(200)
+                .ok()
+                .map(Arc::new),
+            rest: None,
+        };
+        let mut expected = preflight.head.clone();
+        expected.extend_from_slice(b"tail");
+
+        let (mut queue, _, _) = preflight.into_queue();
+        assert!(queue.iter().all(|slice| slice.len() <= REPLAY_SLICE));
+        let replayed: Vec<u8> = queue.iter().flatten().copied().collect();
+        assert!(
+            replayed == expected,
+            "replay must preserve order and content"
+        );
+
+        // The upstream connection may still hold a slice after the queue is gone.
+        let in_flight = queue.pop_front();
+        drop(queue);
+        assert_eq!(pool.available_permits(), 0);
+        drop(in_flight);
+        assert_eq!(pool.available_permits(), 200);
+    }
+}

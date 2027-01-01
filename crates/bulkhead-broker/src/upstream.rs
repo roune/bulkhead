@@ -93,15 +93,32 @@ pub enum UpstreamError {
     /// No pinned address accepted a connection.
     #[error("upstream connection failed: {0}")]
     Connect(String),
-    /// The HTTP exchange failed before response headers arrived.
+    /// The connection failed after the request was dispatched, before response
+    /// headers arrived.
     #[error("upstream request failed: {0}")]
     Exchange(String),
-    /// The upstream did not answer in time.
-    #[error("upstream timed out")]
+    /// Resolution or connection setup took too long.
+    #[error("upstream connection timed out")]
     TimedOut,
+    /// The request was dispatched but no response headers arrived in time.
+    #[error("upstream response timed out")]
+    ResponseTimedOut,
     /// The session lease was revoked.
     #[error("session lease revoked")]
     Revoked,
+}
+
+impl UpstreamError {
+    /// Whether the upstream may have received the request. Such a call keeps its
+    /// charge (RFC-006 §4.1); otherwise an upstream that never answers would
+    /// serve unlimited calls.
+    pub(crate) const fn dispatched(&self) -> bool {
+        matches!(self, Self::Exchange(_) | Self::ResponseTimedOut)
+    }
+
+    pub(crate) const fn timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::ResponseTimedOut)
+    }
 }
 
 /// Canonical upstream origin of a Pattern A route.
@@ -171,7 +188,12 @@ pub fn tls_config_with_roots(roots: RootCertStore) -> Result<ClientConfig, rustl
 ///
 /// `allow_loopback` is the policy's `sandbox.allow_loopback_upstream`. It admits
 /// loopback only for origins that are themselves loopback names, so a public
-/// hostname rebinding to `127.0.0.1` stays blocked even when it is set.
+/// hostname rebinding to `127.0.0.1` stays blocked even when it is set. As
+/// RFC-006 §3.2 specifies, it also admits RFC 1918 and ULA addresses, for any
+/// origin.
+///
+/// A metadata address is reported in preference to any other blocked one, so the
+/// verdict does not depend on the order of the answer.
 pub fn validate_candidates(
     host: &str,
     candidates: &[IpAddr],
@@ -180,7 +202,11 @@ pub fn validate_candidates(
     if candidates.is_empty() {
         return Err(UpstreamError::Resolve(format!("no addresses for '{host}'")));
     }
-    for &ip in candidates {
+    let metadata_first = candidates
+        .iter()
+        .filter(|ip| is_metadata_ip(**ip))
+        .chain(candidates);
+    for &ip in metadata_first {
         let verdict = validate_ip_safety_floor(ip, allow_loopback);
         let (rule, detail) = match verdict {
             Ok(()) if is_loopback_ip(ip) && !is_loopback_host(host) => (
@@ -334,14 +360,19 @@ where
                     self.timeouts.response_headers,
                     sender.try_send_request(request),
                 )
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    UpstreamError::TimedOut => UpstreamError::ResponseTimedOut,
+                    other => other,
+                })?;
             match attempt {
                 Ok(response) => return Ok((response, sender)),
                 // The upstream closed an idle connection before any byte of
                 // this request was written; only then is a resend safe.
                 Err(mut err) => match err.take_message() {
                     Some(unsent) if reused => request = unsent,
-                    _ => return Err(UpstreamError::Exchange(err.into_error().to_string())),
+                    Some(_) => return Err(UpstreamError::Connect(err.into_error().to_string())),
+                    None => return Err(UpstreamError::Exchange(err.into_error().to_string())),
                 },
             }
         }
@@ -492,6 +523,13 @@ mod tests {
                 let (_, metadata) = blocked("api.example.com", &[ip], allow).expect(ip);
                 assert!(metadata, "{ip} must be classified as metadata");
             }
+        }
+        for order in [
+            ["169.254.1.1", "169.254.169.254"],
+            ["169.254.169.254", "169.254.1.1"],
+        ] {
+            let (_, metadata) = blocked("api.example.com", &order, false).unwrap();
+            assert!(metadata, "verdict must not depend on answer order");
         }
         for ip in [
             "169.254.1.1",

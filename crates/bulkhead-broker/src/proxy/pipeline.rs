@@ -291,7 +291,12 @@ impl Exchange<'_> {
         let mut request = Request::new(upload);
         *request.method_mut() = self.parts.method.clone();
         *request.uri_mut() = uri;
-        *request.headers_mut() = upstream_headers(self.parts.headers.clone(), target, injected);
+        *request.headers_mut() = upstream_headers(
+            self.parts.headers.clone(),
+            target,
+            injected,
+            self.taps_usage(),
+        );
 
         // Stage 7: forward. The connection task races this whole future against
         // revocation; dropping it commits `record` and retains `reservation`.
@@ -379,7 +384,7 @@ impl Exchange<'_> {
         if record.flags.client_failed() {
             return self.deny(record, incomplete(400), None).await;
         }
-        let refunded = reservation.refund_on_transport_error();
+        let refunded = !err.dispatched() && reservation.refund_on_transport_error();
         self.bad_gateway(
             record,
             gateway_status(err),
@@ -411,6 +416,14 @@ impl Exchange<'_> {
                 reason: DecisionReason::PolicyDenied,
                 status_code: 403,
             })
+    }
+
+    fn taps_usage(&self) -> bool {
+        self.shared.policy.config().telemetry.extract_llm_usage
+            && self
+                .canonical
+                .route
+                .is_some_and(|r| r.usage_format != UsageFormat::None)
     }
 
     fn large_body(&self) -> LargeBodyAction {
@@ -610,11 +623,7 @@ pub(crate) fn credential_value(
 }
 
 const fn gateway_status(err: &UpstreamError) -> u16 {
-    if matches!(err, UpstreamError::TimedOut) {
-        504
-    } else {
-        502
-    }
+    if err.timed_out() { 504 } else { 502 }
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {

@@ -23,6 +23,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bulkhead_core::{
@@ -212,6 +213,8 @@ pub(crate) struct Shared {
     epoch: Instant,
     tasks: TaskTracker,
     shutdown: CancellationToken,
+    /// Set by whoever runs [`Shared::close_session`].
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -256,6 +259,41 @@ impl Shared {
                 })
             })
             .map_err(|_| CredentialUnavailable::Revoked)?
+    }
+
+    /// Persists the `SessionRevoked` record if the lease is revoked, returning
+    /// whether it was. Waits for Phase 1 to finish first.
+    async fn record_if_revoked(&self) -> bool {
+        if !self.lease.is_revoked() {
+            return false;
+        }
+        let revocation = self.lease.revoked().await;
+        let event = AuditEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+            timestamp_ms: utc_timestamp_ms(),
+            durability: Durability::DiskBarrier,
+            kind: AuditEventKind::SessionRevoked {
+                reason: revocation.reason,
+                phase1_us: u64::try_from(revocation.phase1.as_micros()).unwrap_or(u64::MAX),
+            },
+        };
+        // Fails only if the sink itself is the reason for the revocation.
+        let _ = self.audit.record_and_wait(event).await;
+        true
+    }
+
+    /// Records a revocation and releases provider leases, once per session.
+    async fn close_session(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let recorded = self.record_if_revoked().await;
+        self.revoke_provider_sessions().await;
+        if !recorded {
+            // A revocation may have arrived during the release.
+            self.record_if_revoked().await;
+        }
     }
 
     async fn revoke_provider_sessions(&self) {
@@ -314,7 +352,8 @@ async fn resolve_credential(
 /// A running per-session reverse proxy.
 ///
 /// Dropping it stops the listener and closes every connection. Prefer
-/// [`ReverseProxy::shutdown`], which also flushes the audit sink.
+/// [`ReverseProxy::shutdown`], which also releases vended credentials and
+/// flushes the audit sink.
 pub struct ReverseProxy {
     shared: Arc<Shared>,
 }
@@ -443,11 +482,12 @@ impl ReverseProxy {
             epoch: Instant::now(),
             tasks,
             shutdown,
+            closed: AtomicBool::new(false),
         });
         shared
             .tasks
             .spawn(accept_loop(Arc::clone(&shared), listener));
-        shared.tasks.spawn(record_revocation(Arc::clone(&shared)));
+        shared.tasks.spawn(watch_revocation(Arc::clone(&shared)));
         shared.tasks.spawn(watch_audit_health(Arc::clone(&shared)));
         Ok(Self { shared })
     }
@@ -499,9 +539,9 @@ impl ReverseProxy {
         self.shared.shutdown.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
-        if !self.shared.lease.is_revoked() {
-            self.shared.revoke_provider_sessions().await;
-        }
+        // Closing the connections may itself have revoked the session, so this
+        // runs last. It is a no-op if `watch_revocation` got there first.
+        self.shared.close_session().await;
         self.shared.audit.flush().await
     }
 }
@@ -603,24 +643,12 @@ async fn watch_audit_health(shared: Arc<Shared>) {
     }
 }
 
-/// Persists the revocation after Phase 1, then releases provider leases.
-async fn record_revocation(shared: Arc<Shared>) {
-    let revocation = tokio::select! {
+/// Closes the session as soon as it is revoked. Once shutdown has begun,
+/// [`ReverseProxy::shutdown`] does so instead, after every connection is gone.
+async fn watch_revocation(shared: Arc<Shared>) {
+    tokio::select! {
         biased;
-        revocation = shared.lease.revoked() => revocation,
-        () = shared.shutdown.cancelled() => return,
-    };
-    let event = AuditEvent {
-        session_id: shared.session_id.clone(),
-        run_id: shared.run_id.clone(),
-        timestamp_ms: utc_timestamp_ms(),
-        durability: Durability::DiskBarrier,
-        kind: AuditEventKind::SessionRevoked {
-            reason: revocation.reason,
-            phase1_us: u64::try_from(revocation.phase1.as_micros()).unwrap_or(u64::MAX),
-        },
-    };
-    // Fails only if the sink itself is the reason for the revocation.
-    let _ = shared.audit.record_and_wait(event).await;
-    shared.revoke_provider_sessions().await;
+        _ = shared.lease.revoked() => shared.close_session().await,
+        () = shared.shutdown.cancelled() => {}
+    }
 }
