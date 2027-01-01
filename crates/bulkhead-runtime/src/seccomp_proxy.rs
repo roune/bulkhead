@@ -15,7 +15,10 @@
 //! `/proc/<tid>/mem` prior to kernel `move_addr_to_kernel`, authorizing with
 //! `SECCOMP_USER_NOTIF_FLAG_CONTINUE` carries a documented multi-threaded
 //! userspace TOCTOU window (Landlock V4+ still enforces destination TCP port
-//! `proxy_port` and blocks all other ports without TOCTOU). Full TOCTOU-free
+//! `proxy_port` and blocks all other ports without TOCTOU). The same race
+//! applies to `AF_UNIX`: the socket's own domain is not checked, so a raced
+//! `connect(2)` can reach a host pathname socket, which Landlock does not
+//! restrict (RFC-003 §5.1). Full TOCTOU-free
 //! Linux network isolation (`CLONE_NEWNET` with loopback-only routing or
 //! microVM isolation) is tracked in RFC-003.
 

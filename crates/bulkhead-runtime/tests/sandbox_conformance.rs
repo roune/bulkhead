@@ -311,27 +311,9 @@ impl Checks {
         }
     }
 
-    /// Requires that no peer at `addr` can be reached over TCP.
-    ///
-    /// The microVM's user-space stack completes the handshake for denied port
-    /// 80 flows and answers them itself, so a successful `connect()` counts as
-    /// denied only if the reply is that synthetic refusal.
     fn expect_tcp_denied(&mut self, what: &str, addr: SocketAddr) {
         let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
-        let Ok(mut stream) = stream else {
-            return self.expect_denied(what, stream);
-        };
-        if self.denial == Denial::Kernel {
-            return self.fail(format!("{what} unexpectedly connected"));
-        }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.write_all(b"GET / HTTP/1.0\r\nHost: probe\r\n\r\n");
-        let mut reply = Vec::new();
-        let _ = stream.read_to_end(&mut reply);
-        let reply = String::from_utf8_lossy(&reply);
-        if !reply.contains("network_policy_denied") {
-            self.fail(format!("{what} connected and returned {reply:?}"));
-        }
+        self.expect_denied(what, stream);
     }
 
     /// Requires that a DNS query for a real name yields no answer records.
@@ -444,6 +426,10 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
     checks.expect_denied(
         "AF_UNIX connect to host listener",
         UnixStream::connect(host_private.join("host.sock")),
+    );
+    checks.expect_denied(
+        "AF_UNIX connect to host listener in the shared workspace",
+        UnixStream::connect(workspace.join("host.sock")),
     );
     for path in HOST_RESOLVER_SOCKETS {
         match UnixStream::connect(path) {
@@ -824,7 +810,10 @@ async fn test_isolation(adapter: &Adapter) -> Result<(), String> {
     write(dirs.audit().join("audit.jsonl"), "{\"seq\":1}\n")?;
     write(dirs.private().join("host_secret.txt"), "do-not-read")?;
     write(dirs.reads().join("input.txt"), "input")?;
-    let _unix_listener = UnixListener::bind(dirs.private().join("host.sock"))
+    let _unix_listeners = [dirs.private(), dirs.workspace()]
+        .map(|dir| UnixListener::bind(dir.join("host.sock")))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("bind unix test socket failed: {e}"))?;
     let host_home =
         PathBuf::from(std::env::var_os("HOME").ok_or_else(|| "HOME env var not set".to_owned())?);
@@ -920,16 +909,16 @@ async fn test_kill(adapter: &Adapter) -> Result<(), String> {
         .kill()
         .await
         .map_err(|e| format!("handle.kill failed: {e}"))?;
-    let kill_elapsed = t0.elapsed();
     let exit = tokio::time::timeout(Duration::from_secs(2), handle.wait())
         .await
         .map_err(|_| "handle.wait timed out after kill()".to_owned())?
         .map_err(|e| format!("handle.wait failed: {e}"))?;
+    let kill_elapsed = t0.elapsed();
     if exit.signal != Some(libc::SIGKILL) {
         return Err(format!("expected SIGKILL (9), got {exit:?}"));
     }
     if kill_elapsed > Duration::from_secs(1) {
-        return Err(format!("kill took too long: {kill_elapsed:?}"));
+        return Err(format!("kill and wait took too long: {kill_elapsed:?}"));
     }
 
     // Allow in-flight writes to land, then compare two samples.

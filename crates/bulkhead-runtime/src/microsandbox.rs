@@ -41,7 +41,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, Uid};
 use serde::Serialize;
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal as Signals, SignalKind, signal};
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 
 use crate::env::validate_env_maps;
@@ -203,6 +203,13 @@ impl MicrosandboxRuntime {
             }
         }
 
+        if let Some(ip) = host_ipv4_addresses()?.into_iter().find(in_guest_pool) {
+            return Err(RuntimeError::LaunchFailed(format!(
+                "host address {ip} lies inside the guest pool {}/{}, where egress rules cannot exclude it",
+                GUEST_POOL.0, GUEST_POOL.1
+            )));
+        }
+
         // 3. Write the launch configuration to a private per-session directory.
         //    `secret_env` travels in this 0600 file and never in `argv`.
         let session_dir = create_unique_session_dir(&sandbox_root, spec.run_id.as_str())?;
@@ -227,6 +234,9 @@ impl MicrosandboxRuntime {
         cmd.arg(format!("{}/{}", GUEST_POOL.0, GUEST_POOL.1));
         cmd.args(["--net-rule", &network_rules(spec.proxy_port)]);
 
+        // Registered before the spawn so no SIGCHLD can be missed.
+        let sigchld = signal(SignalKind::child())
+            .map_err(|e| RuntimeError::LaunchFailed(format!("failed to watch SIGCHLD: {e}")))?;
         let pty = allocate_pty()?;
         let clone_slave = || {
             pty.slave
@@ -266,8 +276,8 @@ impl MicrosandboxRuntime {
             match PtyProxy::start(pty.master, spec.activity_observer) {
                 Ok(proxy) => (None, Some(proxy)),
                 Err(err) => {
-                    let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
-                    let _ = child.wait().await;
+                    let _ = finish_teardown(Pid::from_raw(pid), &mut child).await;
+                    remove_sandbox_record(tool, &name, &cli_home).await;
                     return Err(err);
                 }
             }
@@ -275,7 +285,7 @@ impl MicrosandboxRuntime {
             (Some(pty.master), None)
         };
 
-        let handle = spawn_vm_actor(VmSession {
+        let session = VmSession {
             pgid: Pid::from_raw(pid),
             child,
             headless_tether,
@@ -284,8 +294,8 @@ impl MicrosandboxRuntime {
             name,
             cli_home,
             session_guard: session_guard.disarm_and_clone(),
-        })?;
-        Ok(Box::new(handle))
+        };
+        Ok(Box::new(spawn_vm_actor(session, sigchld)))
     }
 
     fn resolve_sandbox_root(&self) -> Result<PathBuf, RuntimeError> {
@@ -515,7 +525,8 @@ fn locate_libkrunfw(exe: &Path) -> Result<PathBuf, RuntimeError> {
 /// `msb`'s `host` group matches the gateway *and* every address assigned to a
 /// host interface, so `allow@host` alone would also expose a service bound to,
 /// say, the LAN address on `proxy_port`. Denying everything outside the guest
-/// pool first leaves the gateway as the only address the allow rule can match.
+/// pool first leaves the gateway as the only address the allow rule can match,
+/// provided no host interface has an address in the pool (checked at spawn).
 fn network_rules(proxy_port: u16) -> String {
     let (pool, prefix) = GUEST_POOL;
     let mut rules = String::from("deny@[::/0]");
@@ -528,7 +539,45 @@ fn network_rules(proxy_port: u16) -> String {
     rules
 }
 
+fn in_guest_pool(ip: &Ipv4Addr) -> bool {
+    (u32::from(*ip) ^ u32::from(GUEST_POOL.0)) >> (32 - GUEST_POOL.1) == 0
+}
+
+/// Lists the IPv4 addresses assigned to host interfaces.
+#[allow(unsafe_code)]
+fn host_ipv4_addresses() -> Result<Vec<Ipv4Addr>, RuntimeError> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    let mut found = Vec::new();
+    // SAFETY: On success `head` is a list owned by this function until
+    // `freeifaddrs`. `ifa_addr` may be null; when its family is `AF_INET` it
+    // points to a `sockaddr_in`, which is read unaligned.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err(RuntimeError::LaunchFailed(format!(
+                "failed to list host interfaces: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let mut next = head;
+        while let Some(entry) = next.as_ref() {
+            if let Some(addr) = entry.ifa_addr.as_ref()
+                && i32::from(addr.sa_family) == libc::AF_INET
+            {
+                let addr = entry.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                found.push(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)));
+            }
+            next = entry.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    Ok(found)
+}
+
 /// Host path exposed at the same absolute path in the guest.
+///
+/// `msb` lets each writable mount grow by 4 GiB before guest writes fail with
+/// `ENOSPC`. Its structured mount entries cannot change that limit, and its
+/// `SOURCE:DEST:OPTIONS` strings would let a path containing `:` add options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
     bind: PathBuf,
@@ -818,15 +867,10 @@ impl SandboxHandle for MicrosandboxHandle {
     }
 }
 
-fn spawn_vm_actor(mut vm: VmSession) -> Result<MicrosandboxHandle, RuntimeError> {
+fn spawn_vm_actor(mut vm: VmSession, mut sigchld: Signals) -> MicrosandboxHandle {
     let pid = vm.pgid.as_raw().unsigned_abs();
     let (kill_tx, mut kill_rx) = mpsc::channel::<oneshot::Sender<Result<(), RuntimeError>>>(8);
     let (exit_tx, exit_rx) = watch::channel(None);
-    // Registered before the first exit check so no SIGCHLD can be missed.
-    let mut sigchld = signal(SignalKind::child()).map_err(|e| {
-        let _ = killpg(vm.pgid, Signal::SIGKILL);
-        RuntimeError::LaunchFailed(format!("failed to watch SIGCHLD: {e}"))
-    })?;
 
     tokio::spawn(async move {
         let mut kill_replies = Vec::new();
@@ -841,7 +885,11 @@ fn spawn_vm_actor(mut vm: VmSession) -> Result<MicrosandboxHandle, RuntimeError>
                                 "SIGKILL of process group {} failed: {err}", vm.pgid
                             ))));
                         }
-                        _ => kill_replies.push(reply),
+                        // The teardown below waits for the exit, with a deadline.
+                        _ => {
+                            kill_replies.push(reply);
+                            break;
+                        }
                     }
                 }
                 _ = sigchld.recv() => {}
@@ -868,29 +916,32 @@ fn spawn_vm_actor(mut vm: VmSession) -> Result<MicrosandboxHandle, RuntimeError>
         let _ = exit_tx.send(Some(contained.and(result)));
     });
 
-    Ok(MicrosandboxHandle {
+    MicrosandboxHandle {
         pid,
         kill_tx,
         exit_rx,
-    })
+    }
 }
 
 /// Kills whatever is left of the group, reaps the leader, and waits until the
-/// group is empty.
+/// group is empty, all within [`TEARDOWN_TIMEOUT`].
 async fn finish_teardown(
     pgid: Pid,
     child: &mut Child,
 ) -> (Result<(), RuntimeError>, Result<SandboxExit, RuntimeError>) {
+    let deadline = Instant::now() + TEARDOWN_TIMEOUT;
     // macOS reports EPERM when only the zombie leader remains. Emptiness is
     // established below, so the outcome is not inspected here.
     let _ = killpg(pgid, Signal::SIGKILL);
-    let result = child
-        .wait()
-        .await
-        .map(exit_status_to_sandbox_exit)
-        .map_err(|e| RuntimeError::WaitFailed(format!("waiting for msb pid {pgid} failed: {e}")));
+    let result = match tokio::time::timeout(TEARDOWN_TIMEOUT, child.wait()).await {
+        Ok(status) => status.map(exit_status_to_sandbox_exit).map_err(|e| {
+            RuntimeError::WaitFailed(format!("waiting for msb pid {pgid} failed: {e}"))
+        }),
+        Err(_) => Err(RuntimeError::WaitFailed(format!(
+            "msb pid {pgid} did not exit after SIGKILL"
+        ))),
+    };
 
-    let deadline = Instant::now() + TEARDOWN_TIMEOUT;
     let contained = loop {
         match killpg(pgid, None) {
             Err(Errno::ESRCH) => break Ok(()),
@@ -905,7 +956,10 @@ async fn finish_teardown(
     (contained, result)
 }
 
-/// Deletes the sandbox record, including the environment `msb` stored in it.
+/// Deletes the sandbox record, which includes the session environment.
+///
+/// SQLite does not overwrite freed pages, so remnants of the placeholders can
+/// stay in `msb`'s database inside the private state directory.
 async fn remove_sandbox_record(tool: &MsbTool, name: &str, cli_home: &Path) {
     let mut cmd = tool.command(cli_home);
     cmd.args(["rm", "--force", name])
@@ -1010,11 +1064,22 @@ mod tests {
             assert!(covers(outside.into()), "{outside:?} is not denied");
         }
         for inside in [[10, 212, 0, 1], [10, 215, 255, 254]] {
+            assert!(
+                in_guest_pool(&inside.into()),
+                "{inside:?} is outside the pool"
+            );
             assert!(!covers(inside.into()), "{inside:?} is denied");
         }
         // Disjoint blocks whose sizes add up to everything but the pool.
         let total: u64 = denied.iter().map(|&(_, len)| 1u64 << (32 - len)).sum();
         assert_eq!(total, (1u64 << 32) - (1u64 << (32 - GUEST_POOL.1)));
+    }
+
+    #[test]
+    fn lists_host_interface_addresses() {
+        let found = host_ipv4_addresses().unwrap();
+        assert!(found.contains(&Ipv4Addr::LOCALHOST), "{found:?}");
+        assert!(!in_guest_pool(&Ipv4Addr::LOCALHOST));
     }
 
     #[test]

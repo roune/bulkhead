@@ -28,11 +28,11 @@ use crate::seccomp_proxy::{SECCOMP_HANDOFF_ACK, SeccompProxyMediator, extract_ch
 /// names across concurrent spawns.
 static SESSION_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Stdio wiring used by the local runtime adapters when `RuntimeSpec::interactive` is
-/// `false` (headless mode).
+/// Stdio wiring used by the local runtime adapters when
+/// `RuntimeSpec::interactive` is `false` (headless mode).
 ///
-/// Headless stdin is always wired to `/dev/null` (`Stdio::null()`) so the
-/// sandboxed agent can never read from or block on the host controlling TTY.
+/// The sandboxed agent's stdin is always at end of file, so it can never read
+/// from or block on the host controlling TTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeadlessStdio {
     /// Inherit parent stdout and stderr (`stdin = null`). Default for CLI runs.

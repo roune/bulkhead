@@ -32,7 +32,7 @@ Phase 1 revocation (RFC-004) is independent of all this. A process that survives
 - **Survivors** are found by heartbeat. One same-group descendant and one `setsid()` descendant append to workspace files every 10 ms; a file that still grows between 100 ms and 300 ms after teardown counts as a survivor.
 - **Resident memory** is the sum of `ps` RSS over the process group, sampled once per run.
 
-The machine was in ordinary use: the 1-minute load average was between 16 and 28 during the run reported below. The whole set was run three times, and Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
+The machine was in ordinary use: the 1-minute load average was between 9 and 10 during the run reported below. The whole set was run four times. The tables show the last run, which used the adapter as submitted; the earlier three used the same launch path and a slightly different teardown loop. Section 3 gives the spread where it matters. Percentiles are nearest-rank, so at `n = 20` the p95 is the second-largest sample.
 
 The adversarial probes in Section 4 drove `msb` directly from scripts while the adapter was being designed. The conformance suite now automates the direct TCP, DNS, metadata-address, and `AF_UNIX` cases.
 
@@ -44,17 +44,19 @@ The adversarial probes in Section 4 drove `msb` directly from scripts while the 
 
 | Metric | n | No sandbox | `nono` | `microsandbox` |
 | :--- | ---: | ---: | ---: | ---: |
-| Start to first proxy connection, p50 | 20 | 3.42 ms | 19.86 ms | 422.61 ms |
-| same, p95 / max | 20 | 3.91 / 4.25 ms | 22.43 / 28.01 ms | 481.33 / 604.90 ms |
-| Start to exit observed, p50 | 20 | 3.79 ms | 20.25 ms | 550.15 ms |
-| Proxy connect + 1-byte round trip, p50 | 200 | — | 0.20 ms | 1.75 ms |
-| same, p95 / max | 200 | — | 0.25 / 0.41 ms | 13.71 / 17.76 ms |
-| Host RSS, idle program | 1 | — | 1.97 MiB | 200.94 MiB |
-| Host RSS, program holding 512 MiB | 1 | — | 513.98 MiB | 715.06 MiB |
+| Start to first proxy connection, p50 | 20 | 3.50 ms | 18.75 ms | 430.48 ms |
+| same, p95 / max | 20 | 4.16 / 4.21 ms | 20.24 / 21.22 ms | 1083.95 / 1206.66 ms |
+| Start to exit observed, p50 | 20 | 3.82 ms | 19.13 ms | 565.27 ms |
+| Proxy connect + 1-byte round trip, p50 | 200 | — | 0.09 ms | 11.37 ms |
+| same, p95 / max | 200 | — | 0.15 / 0.34 ms | 13.68 / 29.11 ms |
+| Host RSS, idle program | 1 | — | 2.00 MiB | 202.67 MiB |
+| Host RSS, program holding 512 MiB | 1 | — | 514.02 MiB | 716.77 MiB |
 
-Across the three runs the startup p50 was 18.0–21.0 ms for `nono` and 423–754 ms for `microsandbox`; the slowest run started directly after a full release build. The round-trip p50 through the VM was 0.46–1.75 ms. RSS varied by less than 4 MiB.
+Across the four runs the startup p50 was 18.0–21.0 ms for `nono` and 423–754 ms for `microsandbox`; the slowest run started directly after a full release build. RSS varied by less than 4 MiB.
 
-The microVM's memory is demand-paged: the 2 GiB ceiling is not charged up front, and a program's allocation appears on the host roughly one for one. The round-trip tail comes from the VMM's user-space network stack. It is small next to model latency but would show in a benchmark of many short calls.
+The round trip through the VM is less stable. Its p50 was 0.46, 0.74, 1.75, and 11.37 ms in the four runs, while the minimum stayed below 0.5 ms and the p95 between 11.6 and 13.7 ms. A varying share of new connections therefore pays roughly 10 ms. The cause was not investigated. This is small next to model latency, but it would show in a benchmark of many short calls.
+
+The microVM's memory is demand-paged: the 2 GiB ceiling is not charged up front, and a program's allocation appears on the host roughly one for one.
 
 ### 3.2 Teardown
 
@@ -64,9 +66,9 @@ The microVM's memory is demand-paged: the 2 GiB ceiling is not charged up front,
 | `kill()`: `setsid()` descendant survives | 20 | **20** | **0** |
 | `SIGKILL` of Bulkhead: same-group descendant survives | 10 | **10** | **0** |
 | `SIGKILL` of Bulkhead: `setsid()` descendant survives | 10 | **10** | **0** |
-| `kill()` to return, p50 / p95 / max | 20 | 0.06 / 0.08 / 0.09 ms | 4.13 / 12.12 / 23.16 ms |
+| `kill()` to return, p50 / p95 / max | 20 | 0.05 / 0.17 / 0.25 ms | 3.57 / 20.97 / 24.90 ms |
 
-Survivor counts were identical in all three runs. The two latencies measure different things. `nono` returns once the signal is sent. `MicrosandboxRuntime` returns once the process group no longer exists, so its figure includes confirmation. Its worst case over the 60 kills was 45.48 ms, against the 200 ms Phase 2 target.
+Survivor counts were identical in all four runs. The two latencies measure different things. `nono` returns once the signal is sent. `MicrosandboxRuntime` returns once the process group no longer exists, so its figure includes confirmation. Its worst case over the 80 kills was 45.48 ms, against the 200 ms Phase 2 target.
 
 The supervisor rows are for headless runs. RFC-001 Probe 6b attributed that survival to macOS having no `PR_SET_PDEATHSIG`. A controlling terminal provides an equivalent: when the process holding the PTY master dies, the kernel hangs up the session with `SIGHUP`. This works for `msb` because it neither leaves the session nor ignores the signal. An arbitrary agent under `nono` can do either.
 
@@ -76,7 +78,7 @@ The supervisor rows are for headless runs. RFC-001 Probe 6b attributed that surv
 
 ### 4.1 Process model
 
-One `msb run` process leads a new session and forks the VMM into its own process group. Guest processes have no host PID, so a guest `setsid()` changes nothing on the host. Teardown sends `SIGKILL` to the group before the leader is reaped, which keeps the group ID from being reused, and then polls until the group is gone. If it still exists after 2 s, `kill()` and `wait()` return `TerminationFailed`.
+One `msb run` process leads a new session and forks the VMM into its own process group. Guest processes have no host PID, so a guest `setsid()` changes nothing on the host. Teardown sends `SIGKILL` to the group before the leader is reaped, which keeps the group ID from being reused, and then polls until the group is gone. If that takes more than 2 s, `kill()` and `wait()` return `TerminationFailed`.
 
 Headless runs also receive a private PTY as controlling terminal. Without it, killing Bulkhead left the VM running.
 
@@ -90,14 +92,15 @@ The guest's only interface ends in a user-space stack inside the VMM. The adapte
 | Another port on the gateway, with a host service listening | Refused |
 | `1.1.1.1` on 443 and on the proxy port | Refused |
 | IPv6 `2606:4700:4700::1111` | `ENETUNREACH` |
-| `169.254.169.254:80` | Local `403 network_policy_denied`; no packet leaves the host |
+| `169.254.169.254:80` | Refused |
 | UDP/53 and `getaddrinfo` | `NXDOMAIN` made by the VMM; 0 queries seen upstream (6 with DNS allowed, as a control) |
+| Unassigned address in the guest pool, port 80 | Local `403 network_policy_denied`; no packet leaves the host |
 | ICMP, `vsock`, host `AF_UNIX` socket in the shared workspace | Timeout, `ENODEV`, refused |
 
 Two behaviors need care:
 
-- **The `host` destination group is wider than documented.** In `v0.8.7`, `allow@host` matches the gateway and also every address assigned to a host interface. With that rule alone, a guest reached a service bound to another host address on the same port. The adapter puts the guest in `10.212.0.0/14` and first denies the complement of that block, which leaves the gateway as the only address the allow rule can match.
-- **Denied port-80 flows complete a handshake.** The VMM accepts the connection and answers 403 itself. A probe that treats `connect()` as success will report a leak that does not exist.
+- **The `host` destination group is wider than documented.** In `v0.8.7`, `allow@host` matches the gateway and also every address assigned to a host interface. With that rule alone, a guest reached a service bound to another host address on the same port. The adapter puts the guest in `10.212.0.0/14` and first denies the complement of that block, which leaves the gateway as the only address the allow rule can match. `spawn()` refuses to launch if a host interface has an address inside the block, since the rules could not exclude it.
+- **Some denied port-80 flows complete a handshake.** When no rule matches and the default denies, the VMM accepts the connection and answers 403 itself. An explicit deny is refused outright. Under the adapter's rules only unassigned addresses in the guest pool reach the default, but a probe run with a plain deny-by-default policy can report a leak that does not exist.
 
 Denied flows never reach the broker, so they produce no audit event. This is also true of `nono`, where the kernel refuses the call.
 
@@ -108,13 +111,14 @@ Denied flows never reach the broker, so they produce no audit event. This is als
 - The guest's loopback is its own. Loopback proxy addresses on `proxy_port` in `env` and `secret_env` values are rewritten to `host.microsandbox.internal`. A broker that validates `Host` must accept that name.
 - The image must already be cached. `spawn()` never pulls. A digest reference is preferable to a tag.
 - A guest program killed by a signal is reported as exit code 255, and a guest that fails to boot as exit code 1 from `wait()`.
+- Each writable mount can grow by 4 GiB, `msb`'s default. Further writes fail with `ENOSPC`. Existing content is not counted. `msb`'s structured configuration offers no way to change this, and its string form is unsafe for paths containing `:`.
 - Programs run as root in the guest, under `msb`'s `restricted` profile. Agents that refuse to run as root need an image-level user; this is not handled yet.
 
 ### 4.4 Limits
 
 - Only Apple silicon macOS and `msb` `0.8.x` from `0.8.7` are accepted. Anything else returns `Unsupported`, because the group and policy behavior above was read and probed on that release only.
 - The VMM, its network stack, and its file server join the trusted computing base. This RFC tested policy, not resistance to a VM escape.
-- `secret_env` is passed in a `0600` file, never in `argv`. `msb` copies it into its own sandbox record, which the adapter deletes on exit. If Bulkhead itself is killed, the VM ends but the record and the session directory stay on disk. They hold placeholders, not real credentials. `NonoRuntime` leaves its session directory behind in the same case.
+- `secret_env` is passed in a `0600` file, never in `argv`. `msb` copies it into its own sandbox record, which the adapter deletes on exit. SQLite does not overwrite the freed pages, so remnants stay in the database under the `0700` state directory. If Bulkhead itself is killed, the VM ends but the whole record and the session directory stay on disk. In both cases the values are placeholders and proxy credentials, not real upstream credentials. `NonoRuntime` leaves its session directory behind in the same case.
 - Hosted CI has no Apple silicon runner with virtualization configured for this project, so the suite reports this adapter as skipped there. It has to be run locally before changing the adapter or the accepted `msb` version.
 
 ---
@@ -125,12 +129,16 @@ Denied flows never reach the broker, so they produce no audit event. This is als
 
 `NonoRuntime` requires Landlock ABI V4 (kernel 6.7) and fails closed below it. Landlock restricts files and TCP ports, a static seccomp filter refuses UDP and raw sockets, and a seccomp notifier restricts destinations to loopback and refuses `AF_UNIX` connections.
 
-CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw UDP/53, `getaddrinfo`, an ungranted `AF_UNIX` listener, and the `systemd-resolved`, `nscd`, and D-Bus sockets.
+CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw UDP/53, `getaddrinfo`, an ungranted `AF_UNIX` listener, and the `systemd-resolved`, `nscd`, and D-Bus sockets. On the CI runner the `systemd-resolved` and D-Bus sockets accepted connections from outside the sandbox and refused them inside; `nscd` was not running.
 
 Two gaps remain:
 
 - **Teardown.** The adapter signals a process group, so `setsid()` escapes it as on macOS. The suite asserts this, so a future fix has to update the expectation.
-- **Destination check.** The notifier reads the socket address from the caller's memory and then lets the system call continue. Another thread can change the address in between. Landlock still restricts the port, so the exposure is an external host listening on the session's proxy port.
+- **Destination check.** The notifier reads the socket address from the caller's memory and then lets the system call continue. Another thread can change the address in between, which exposes two things:
+  - An external host listening on the session's proxy port. Landlock still restricts the port for `connect()`; whether it also covers a TCP Fast Open `sendto()` was not tested.
+  - Host pathname `AF_UNIX` sockets. The notifier does not check the socket's own domain, so a program can present a loopback address for an `AF_UNIX` socket and then swap in a path. Landlock ABI V6 scopes abstract sockets only. Winning this race reaches `systemd-resolved`, which is a DNS channel, or D-Bus.
+
+  The `AF_UNIX` swap was reproduced on the guest kernel with a minimal notifier and a forced ordering. It was not attempted against `NonoRuntime`, and how often the race can be won was not measured.
 
 ### 5.2 Teardown: `cgroup.kill`
 
@@ -166,7 +174,7 @@ Measured once as root on the guest kernel; creating the namespace and listener t
 | Outer abstract `AF_UNIX` socket | `ECONNREFUSED` |
 | Outer pathname `AF_UNIX` socket | **Connected** |
 
-With no route there is no address to race on, which closes the destination-check gap in 5.1. Pathname sockets follow the filesystem, not the network namespace, so the existing `AF_UNIX` filter or a mount namespace is still required to hide the resolver and D-Bus sockets. Unprivileged use needs a user namespace, which some distributions restrict; the adapter must detect that and fail closed.
+With no route there is no address to race on, which closes the destination-check gap in 5.1. Pathname sockets follow the filesystem, not the network namespace. The adapter therefore also needs a mount namespace without the host's `/run`, or a static seccomp rule that refuses `socket(AF_UNIX)`. The current notifier is not enough, because of the race in 5.1. Unprivileged use needs a user namespace, which some distributions restrict; the adapter must detect that and fail closed.
 
 **Shared namespace (sidecar).** Where the broker and agent share a network namespace, as in a pod, filter by owner. The setup step holds `CAP_NET_ADMIN`; the agent runs without capabilities, with `no_new_privs`, under a different UID than the broker.
 
@@ -196,8 +204,8 @@ The port-53 rule and the two sets are needed only if a policy allows a destinati
 
 | Property | `nono` macOS | `microsandbox` macOS | `nono` Linux | Linux, as specified |
 | :--- | :--- | :--- | :--- | :--- |
-| Direct egress blocked | Yes | Yes | Yes, with the address race in 5.1 | Yes, no route |
-| DNS blocked | Yes | Yes | Yes | Yes |
+| Direct egress blocked | Yes | Yes | Yes, except for the race in 5.1 | Yes, no route |
+| DNS blocked | Yes | Yes | Yes, except for the race in 5.1 | Yes, with host sockets hidden |
 | `setsid()` descendant ends on `kill()` | No | Yes | No | Yes (`cgroup.kill`) |
 | Tree ends if Bulkhead is killed | No | Yes | Not measured | PID namespace; not measured |
 | Runs host binaries | Yes | No | Yes | Yes |
@@ -227,8 +235,9 @@ The issue refers to a shared `redteam/` suite. That directory does not exist yet
 
 ## 7. Follow-Up
 
-1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace.
-2. Remove session directories and `msb` records left by a killed Bulkhead at the next start.
+1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace, hidden host sockets. Until then, consider refusing `socket(AF_UNIX)` in `NonoRuntime` on Linux, which closes the DNS half of the race.
+2. At the next start, remove what a killed Bulkhead leaves behind: session directories and `msb` records. `msb`'s per-sandbox lock files also accumulate in normal use.
 3. Support a non-root guest user for agents that refuse to run as root.
 4. Have the broker accept `host.microsandbox.internal:<port>` when it validates `Host`.
-5. Report the `host` group behavior in 4.2 to the `microsandbox` project.
+5. Report the `host` group behavior in 4.2 to the `microsandbox` project, and ask for a quota field in its structured mounts.
+6. In CI, build rustdoc with the `microsandbox` feature and check the library with default features. The workflow file was outside this change's scope.
