@@ -13,7 +13,12 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+# Safe `waitid(WNOWAIT)` and process-group signalling. `nix` does not expose
+# `waitid` on macOS, which the supervisor needs to avoid signalling a reused PID.
+rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
