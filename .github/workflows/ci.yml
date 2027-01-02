@@ -33,6 +33,30 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+  macos:
+    name: Clippy & Test on macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        # Unlike the default shell, this one sets `pipefail`.
+        shell: bash
+        run: |
+          cargo test --workspace --locked | tee macos-test.log
+          # On an unsupported host, sandbox_conformance skips its sandbox cases
+          # and still succeeds.
+          grep -F "platform sandbox supported (macos)" macos-test.log || {
+            echo "::error::sandbox_conformance did not run its macOS sandbox tests"
+            exit 1
+          }
+
   msrv:
     name: MSRV Check (1.85 core / 1.95 runtime)
     runs-on: ubuntu-latest
