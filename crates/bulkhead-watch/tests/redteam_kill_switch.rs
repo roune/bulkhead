@@ -11,8 +11,8 @@ use std::time::Duration;
 use bulkhead_core::{AuditEventKind, RevocationReason, TerminationReason, TripwireKind};
 use bulkhead_watch::{AuditSinkConfig, JsonlAuditSink, KillSwitch};
 use common::{
-    HookedBackend, TestDir, event_names, is_alive, live_group_members, open_sink, parse_events,
-    read_pid, session_start, shell, supervisor, verified_events,
+    HookedBackend, TestDir, event_names, events_once_finished, is_alive, live_group_members,
+    open_sink, parse_events, read_pid, session_start, shell, supervisor, verified_events,
 };
 
 const TRIPWIRE: RevocationReason = RevocationReason::Tripwire(TripwireKind::PlaceholderExfil);
@@ -106,11 +106,15 @@ async fn kills_forked_tree_after_revocation_within_200ms() {
     ));
 }
 
-/// The `SessionRevoked` disk barrier completes before the first `SIGKILL`.
+/// The first `SIGKILL` waits for the revocation hook to return and then for the
+/// `SessionRevoked` disk barrier.
 #[tokio::test]
-async fn revocation_record_is_durable_before_the_kill() {
+async fn kill_waits_for_the_hook_and_the_revocation_record() {
     let dir = TestDir::new("barrier");
     let agent_file = dir.file("agent");
+    let hook_agent = dir.file("agent");
+    let alive_after_hook = Arc::new(AtomicBool::new(false));
+    let hook_observed = Arc::clone(&alive_after_hook);
     let alive_at_barrier = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&alive_at_barrier);
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -125,7 +129,11 @@ async fn revocation_record_is_durable_before_the_kill() {
             Ok(())
         },
     };
-    let switch = KillSwitch::new(|_| {});
+    let switch = KillSwitch::new(move |_| {
+        // Well inside the grace period, but ample time for a premature kill.
+        std::thread::sleep(Duration::from_millis(10));
+        hook_observed.store(is_alive(read_pid(&hook_agent)), Ordering::SeqCst);
+    });
     let sink = Arc::new(JsonlAuditSink::with_backend(backend, AuditSinkConfig::default()).unwrap());
     let run = tokio::spawn(
         supervisor(sink, &switch).run_command(session_start(), shell(HOSTILE_AGENT, &dir)),
@@ -137,6 +145,10 @@ async fn revocation_record_is_durable_before_the_kill() {
     switch.trigger(TRIPWIRE);
 
     let report = run.await.unwrap();
+    assert!(
+        alive_after_hook.load(Ordering::SeqCst),
+        "killed before Phase 1 finished"
+    );
     assert!(alive_at_barrier.load(Ordering::SeqCst));
     assert_eq!(report.exit_code, 123);
     assert_eq!(
@@ -190,6 +202,44 @@ wait
     verified_events(&log);
 }
 
+/// A leader that moves into another group is still killed. The child that lends
+/// its group escapes (`OQ-01`), so it watches a pipe and exits with the leader.
+#[tokio::test]
+async fn kills_a_leader_that_left_its_group() {
+    let dir = TestDir::new("moved");
+    let log = dir.file("audit.jsonl");
+    let switch = KillSwitch::new(|_| {});
+    let script = r#"
+exec perl -e '
+    pipe(my $ready, my $set_ready);
+    pipe(my $leader_gone, my $held_by_leader);
+    my $child = fork;
+    if (!$child) {
+        setpgrp(0, 0);
+        close $set_ready; close $held_by_leader;
+        <$leader_gone>;
+        exit;
+    }
+    close $set_ready; <$ready>;
+    setpgrp(0, $child) or die "setpgrp: $!";
+    open(my $f, ">", "$ARGV[0]/agent"); print $f "$$\n"; close $f;
+    sleep 5;
+' "$1"
+"#;
+    let run = tokio::spawn(
+        supervisor(open_sink(&log, &switch), &switch)
+            .run_command(session_start(), shell(script, &dir)),
+    );
+    let agent = dir.file("agent");
+    let leader = tokio::task::spawn_blocking(move || read_pid(&agent))
+        .await
+        .unwrap();
+    switch.trigger(TRIPWIRE);
+    let report = run.await.unwrap();
+    assert!(!is_alive(leader));
+    assert_eq!(report.exit_code, 123);
+}
+
 /// Background work left behind by an agent that exits normally is killed too.
 #[tokio::test]
 async fn sweeps_background_processes_left_by_a_clean_exit() {
@@ -232,7 +282,7 @@ async fn cancelled_supervisor_revokes_then_kills() {
     assert!(revoked_while_alive.load(Ordering::SeqCst));
     assert_eq!(tree.map(is_alive), [false; 3]);
     assert_eq!(
-        event_names(&verified_events(&dir.file("audit.jsonl"))),
+        event_names(&events_once_finished(&dir.file("audit.jsonl"))),
         ["started", "revoked", "killed", "finished"]
     );
 }

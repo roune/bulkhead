@@ -155,6 +155,15 @@ pub fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Events of a session whose future was dropped. The drop waits for the kill but
+/// not for a slow disk to take the closing records.
+pub fn events_once_finished(log: &Path) -> Vec<AuditEventKind> {
+    wait_for("final record", || {
+        fs::read_to_string(log).is_ok_and(|text| text.contains("session_finished"))
+    });
+    verified_events(log)
+}
+
 pub fn read_pid(path: &Path) -> i32 {
     let mut pid = None;
     wait_for("pid file", || {

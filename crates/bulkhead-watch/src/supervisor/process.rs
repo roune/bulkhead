@@ -98,6 +98,10 @@ impl ChildCommand {
 
     /// Returns the underlying command for adding arguments, environment,
     /// working directory, and stdio. The process group is set at spawn.
+    ///
+    /// Do not use [`Stdio::piped`]: [`SupervisedChild`] does not expose the
+    /// pipes, so a child that fills one blocks until it is killed. Pass a file
+    /// or the write end of a pipe you read yourself.
     pub fn command_mut(&mut self) -> &mut Command {
         &mut self.command
     }

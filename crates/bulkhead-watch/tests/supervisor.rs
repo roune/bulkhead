@@ -19,8 +19,8 @@ use bulkhead_watch::{
     SupervisedChild, SupervisionReport, TurnMode,
 };
 use common::{
-    HookedBackend, TestDir, event_names, is_alive, open_sink, parse_events, read_pid,
-    session_start, shell, supervisor, supervisor_in, verified_events,
+    HookedBackend, TestDir, event_names, events_once_finished, is_alive, open_sink, parse_events,
+    read_pid, session_start, shell, supervisor, supervisor_in, verified_events,
 };
 
 async fn run_script(script: &str) -> (SupervisionReport, Vec<AuditEventKind>) {
@@ -444,7 +444,7 @@ async fn dropped_run_still_audits_an_earlier_tripwire() {
     switch.trigger(RevocationReason::Tripwire(TripwireKind::MetadataSsrf));
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
-    let events = verified_events(&log);
+    let events = events_once_finished(&log);
     assert_eq!(
         event_names(&events),
         ["started", "revoked", "killed", "finished"]
@@ -467,7 +467,7 @@ fn runtime_shutdown_tears_the_session_down() {
     drop(runtime);
     assert!(!is_alive(pid));
     assert_eq!(
-        event_names(&verified_events(&log)),
+        event_names(&events_once_finished(&log)),
         ["started", "revoked", "killed", "finished"]
     );
 }
@@ -555,6 +555,51 @@ async fn broken_wait_is_revoked_then_killed() {
             "{case}"
         );
     }
+}
+
+/// Adapter whose first `wait` fails and whose later ones work.
+struct WaitRecovers(SupervisedChild, AtomicBool);
+
+impl SandboxHandle for WaitRecovers {
+    fn pid(&self) -> Option<u32> {
+        self.0.pid()
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        self.0.kill()
+    }
+
+    fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
+        if self.1.swap(true, Ordering::SeqCst) {
+            return self.0.wait();
+        }
+        Box::pin(async { Err(RuntimeError::WaitFailed("connection reset".to_owned())) })
+    }
+}
+
+/// The failure that ended the session stays in the report even if the kill it
+/// led to is then confirmed.
+#[tokio::test]
+async fn wait_failure_is_reported_after_a_confirmed_kill() {
+    let dir = TestDir::new("wait-recovers");
+    let log = dir.file("audit.jsonl");
+    let command = shell("exec sleep 300", &dir);
+    let switch = KillSwitch::new(|_| {});
+    let report = supervisor(open_sink(&log, &switch), &switch)
+        .run(session_start(), move || async move {
+            let handle = WaitRecovers(command.spawn()?, AtomicBool::new(false));
+            Ok(Box::new(handle) as Box<dyn SandboxHandle>)
+        })
+        .await;
+    assert_eq!(report.exit_code, 125);
+    assert!(matches!(
+        report.runtime_error,
+        Some(RuntimeError::WaitFailed(_))
+    ));
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "killed", "finished"]
+    );
 }
 
 /// Adapter that, like one that only tracks its root, reports an exit while the
@@ -737,6 +782,53 @@ async fn interactive_transitions_are_flushed_before_the_final_record() {
                 ["started", "turn", "turn", "turn", "finished"]
             );
         }
+    }
+}
+
+/// A tripwire on the agent's last requests counts even though the agent has
+/// already exited by itself.
+#[tokio::test]
+async fn tripwire_before_the_final_record_outranks_a_clean_exit() {
+    let dir = TestDir::new("late-trip");
+    let switch = KillSwitch::new(|_| {});
+    let (sink, log) = hooked_sink(None, |_| Ok(()));
+    let sink = Arc::new(TripOnFlush(sink, switch.clone()));
+    let (supervisor, activity) = supervisor_in(TurnMode::Interactive, sink, &switch);
+    activity.on_human_submit();
+    let report = supervisor
+        .run_command(session_start(), shell("exit 0", &dir))
+        .await;
+    assert_eq!(report.exit_code, 123);
+    let events = parse_events(&log.lock().unwrap());
+    assert_eq!(
+        event_names(&events),
+        ["started", "turn", "revoked", "killed", "finished"]
+    );
+    assert_eq!(finished(&events), (TerminationReason::TripwireKilled, 123));
+}
+
+/// Leaves transitions for the shutdown flush and trips the switch during it.
+struct TripOnFlush(Arc<dyn AuditSink>, KillSwitch);
+
+impl AuditSink for TripOnFlush {
+    fn is_healthy(&self) -> bool {
+        self.0.is_healthy()
+    }
+
+    fn reserve(&self) -> Result<Box<dyn AuditPermit>, AuditError> {
+        Err(AuditError::BufferSaturated)
+    }
+
+    fn record_and_wait(&self, event: AuditEvent) -> BoxFuture<'_, Result<u64, AuditError>> {
+        if matches!(event.kind, AuditEventKind::TurnTransition { .. }) {
+            self.1
+                .trigger(RevocationReason::Tripwire(TripwireKind::DeniedBurst));
+        }
+        self.0.record_and_wait(event)
+    }
+
+    fn flush(&self) -> BoxFuture<'_, Result<(), AuditError>> {
+        self.0.flush()
     }
 }
 

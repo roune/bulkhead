@@ -15,6 +15,10 @@
 //! Each session runs on its own thread, so this sequence also completes when
 //! the caller drops the supervising future or shuts its async runtime down.
 //!
+//! If a cause fires after the agent has exited but before the outcome is
+//! settled, all steps still run and `ProcessKilled` carries the agent's own
+//! exit status.
+//!
 //! An agent that exits by itself is not a kill. Background processes it left
 //! in its group are swept without Phase 1 or a `ProcessKilled` record, and the
 //! switch stays armed. Callers should revoke the lease once the run returns.
@@ -199,6 +203,13 @@ impl Supervisor {
     /// ends as [`TerminationReason::RuntimeError`] with no `ProcessKilled`. For
     /// a sandbox without a host PID, the exit status is the only evidence.
     ///
+    /// Those survivors keep running, without their lease. They cannot be killed
+    /// from here, because their group ID may be recycled once the adapter has
+    /// reaped the root. Emptying the group before reaping is the adapter's job.
+    /// `bulkhead_runtime::NonoRuntime` does not do so yet: it can leave
+    /// processes behind when the root exits by itself and, on macOS, when a
+    /// tree is killed while it is forking.
+    ///
     /// Nothing stops other holders of the sink from logging after the final
     /// `SessionFinished` record. When an agent exits by itself, requests still
     /// in flight in the broker can do so.
@@ -295,6 +306,7 @@ impl Supervisor {
             sup: self,
             audit_error: None,
             runtime_error: None,
+            wait_error: None,
             sandbox_exit: None,
             phase2: None,
             teardown: None,
@@ -358,7 +370,8 @@ impl Supervisor {
             None => Some(Err(adapter_panicked())),
         };
         // Without a reliable exit the tree may still be alive.
-        if let Some(Err(_)) = exited {
+        if let Some(Err(err)) = exited {
+            session.wait_error = Some(err);
             self.revoke(RevocationReason::RuntimeError).await;
         }
         session.conclude(Some(handle)).await
@@ -427,6 +440,9 @@ struct Session<'a> {
     sup: &'a Supervisor,
     audit_error: Option<AuditError>,
     runtime_error: Option<RuntimeError>,
+    /// Failure that led to the kill. Unlike `runtime_error`, it does not stop
+    /// the kill from being confirmed.
+    wait_error: Option<RuntimeError>,
     sandbox_exit: Option<SandboxExit>,
     phase2: Option<Duration>,
     teardown: Option<Duration>,
@@ -650,7 +666,7 @@ impl Session<'_> {
             teardown: self.teardown,
             activity: self.sup.activity.finish(),
             audit_error: self.audit_error,
-            runtime_error: self.runtime_error,
+            runtime_error: self.runtime_error.or(self.wait_error),
         }
     }
 }
