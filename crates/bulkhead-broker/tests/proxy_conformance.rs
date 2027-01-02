@@ -2260,6 +2260,29 @@ async fn a_revocation_caused_by_shutdown_is_recorded_and_releases_credentials() 
     }
 }
 
+/// Shutdown looks for a revocation before it releases credentials. One that
+/// arrives during the release must still be recorded.
+#[tokio::test]
+async fn a_revocation_during_credential_release_is_recorded() {
+    let provider = Arc::new(VendingProvider::default());
+    let seam = Arc::clone(&provider);
+    let toml = policy("https://api.example.com", "");
+    let session = Session::start_with(&toml, |c| c.providers = vec![seam]).await;
+    *provider.revokes.lock().unwrap() = Some(session.proxy.lease().clone());
+    let events = session.finish().await;
+    assert_eq!(provider.released.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(
+            events.last().map(|e| &e.kind),
+            Some(AuditEventKind::SessionRevoked {
+                reason: RevocationReason::OperatorCancel,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_client_hanging_up_mid_stream_is_recorded_with_partial_usage() {
     let upstream = Upstream::start(|_req| async {

@@ -17,7 +17,8 @@ use bulkhead_broker::upstream::UpstreamResolver;
 use bulkhead_broker::{ReverseProxy, ReverseProxyConfig, SessionLease};
 use bulkhead_core::{
     AuditEvent, AuditEventKind, BoxFuture, CredentialError, CredentialProvider, CredentialRequest,
-    CredentialSlot, HttpRequestAudit, ResolvedCredential, RunId, SecretValue, SessionId,
+    CredentialSlot, HttpRequestAudit, ResolvedCredential, RevocationReason, RunId, SecretValue,
+    SessionId,
 };
 use bulkhead_policy::CompiledPolicy;
 use bulkhead_watch::audit::{AuditSinkConfig, JsonlAuditSink, verify_audit_log};
@@ -307,6 +308,8 @@ pub struct VendingProvider {
     pub broken: Option<&'static str>,
     /// Fails every resolution once set.
     pub down: AtomicBool,
+    /// Lease to revoke while the session is being released.
+    pub revokes: Mutex<Option<SessionLease>>,
 }
 
 impl CredentialProvider for VendingProvider {
@@ -337,6 +340,9 @@ impl CredentialProvider for VendingProvider {
 
     fn revoke_session(&self, _session_id: SessionId) -> BoxFuture<'_, Result<(), CredentialError>> {
         self.released.fetch_add(1, Ordering::SeqCst);
+        if let Some(lease) = self.revokes.lock().unwrap().take() {
+            lease.revoke_now(RevocationReason::OperatorCancel);
+        }
         Box::pin(async { Ok(()) })
     }
 }
