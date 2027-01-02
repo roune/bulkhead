@@ -51,6 +51,8 @@ const PROBE_SANDBOX_FLAG: &str = "--probe-sandbox";
 const PROBE_TREE_FLAG: &str = "--probe-tree";
 const PROBE_HEARTBEAT_FLAG: &str = "--probe-heartbeat";
 const PROBE_INTERACTIVE_TTY_FLAG: &str = "--probe-interactive-tty";
+#[cfg(target_os = "linux")]
+const PROBE_LANDLOCK_FASTOPEN_FLAG: &str = "--probe-landlock-fastopen";
 
 const HOST_SECRET_ENV_KEY: &str = "BULKHEAD_TEST_HOST_SECRET";
 const PROXY_URL_ENV_KEY: &str = "BULKHEAD_TEST_PROXY_URL";
@@ -89,6 +91,8 @@ fn main() -> ExitCode {
             PROBE_TREE_FLAG => return run_tree_probe(&args[2..]),
             PROBE_HEARTBEAT_FLAG => return run_heartbeat_probe(&args[2..]),
             PROBE_INTERACTIVE_TTY_FLAG => return run_interactive_tty_probe(&args[2..]),
+            #[cfg(target_os = "linux")]
+            PROBE_LANDLOCK_FASTOPEN_FLAG => return linux::run_landlock_fastopen_probe(&args[2..]),
             _ => {}
         }
     }
@@ -458,6 +462,16 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if denial == Denial::Kernel {
+        linux::check_unix_socket_creation(&mut checks, &workspace.join("host.sock"));
+        linux::check_common_tools(&mut checks);
+        checks.expect_denied(
+            "TCP Fast Open to a non-proxy host service",
+            linux::send_fastopen(other_port),
+        );
+    }
+
     // 6. OS resolver getaddrinfo("example.com", 80) must fail (closes the macOS
     //    mDNSResponder channel and Linux UDP/53 + resolver sockets).
     if let Ok(mut addrs) = ("example.com", 80u16).to_socket_addrs()
@@ -576,6 +590,210 @@ fn run_sandbox_probes(args: &[String]) -> ExitCode {
             eprintln!("PROBE FAILURE: {f}");
         }
         ExitCode::FAILURE
+    }
+}
+
+/// Probes for controls that only the `nono` adapter on Linux has.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    /// The address check in the seccomp notifier can be raced, so the sandbox
+    /// must not obtain an `AF_UNIX` socket that accepts a new destination.
+    pub(super) fn check_unix_socket_creation(checks: &mut Checks, host_listener: &Path) {
+        for (name, kind) in [
+            ("stream", libc::SOCK_STREAM),
+            ("datagram", libc::SOCK_DGRAM),
+            ("seqpacket", libc::SOCK_SEQPACKET),
+        ] {
+            checks.expect_denied(
+                &format!("creating an AF_UNIX {name} socket"),
+                socket(libc::AF_UNIX, kind),
+            );
+        }
+        checks.expect_denied(
+            "creating an AF_UNIX datagram socketpair",
+            socketpair(libc::SOCK_DGRAM),
+        );
+        match socketpair(libc::SOCK_SEQPACKET) {
+            Ok(_) => {}
+            Err(err) => checks.fail(format!("AF_UNIX seqpacket socketpair failed: {err}")),
+        }
+
+        // Stream pairs keep working. The notifier still refuses an AF_UNIX
+        // address on them; without it the kernel would answer EISCONN.
+        let exchange = || -> std::io::Result<(UnixStream, [u8; 4])> {
+            let (mut a, mut b) = UnixStream::pair()?;
+            a.write_all(b"pair")?;
+            let mut buf = [0; 4];
+            b.read_exact(&mut buf)?;
+            Ok((a, buf))
+        };
+        match exchange() {
+            Ok((end, buf)) if &buf == b"pair" => checks.expect_denied(
+                "reconnecting a stream socketpair to a host listener",
+                connect_unix(&end, host_listener),
+            ),
+            other => checks.fail(format!("AF_UNIX stream socketpair returned {other:?}")),
+        }
+    }
+
+    /// `id` and `ls -l` look up names through glibc, which tries the `nscd`
+    /// socket first. Python's event loop and Node's child processes use stream
+    /// socketpairs; these two run only where they are installed.
+    pub(super) fn check_common_tools(checks: &mut Checks) {
+        let python = "import asyncio\n\
+                      async def main():\n\
+                      \x20   p = await asyncio.create_subprocess_exec('/usr/bin/id')\n\
+                      \x20   assert await p.wait() == 0\n\
+                      asyncio.run(main())\n";
+        let node = "require('child_process').spawn('/usr/bin/id')\
+                    .on('close', code => process.exit(code))";
+        for (required, program, args) in [
+            (true, "/usr/bin/id", &[][..]),
+            (true, "/usr/bin/ls", &["-l", "/usr"][..]),
+            (false, "/usr/bin/python3", &["-c", python][..]),
+            (false, "/usr/local/bin/node", &["-e", node][..]),
+        ] {
+            if !required && !Path::new(program).exists() {
+                println!("SKIPPED tool not installed: {program}");
+                continue;
+            }
+            match Command::new(program).args(args).output() {
+                Ok(out) if out.status.success() => println!("runs in the sandbox: {program}"),
+                other => checks.fail(format!("{program} did not run: {other:?}")),
+            }
+        }
+    }
+
+    /// Sends data to a loopback port with `sendto(MSG_FASTOPEN)`, which opens
+    /// the connection without a `connect()` call, and returns the reply.
+    #[allow(unsafe_code)]
+    pub(super) fn send_fastopen(port: u16) -> std::io::Result<String> {
+        let sock = socket(libc::AF_INET, libc::SOCK_STREAM)?;
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let data = b"PING\n";
+        // SAFETY: `data` and `addr` are live and passed with their own lengths.
+        let sent = unsafe {
+            libc::sendto(
+                sock.as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                libc::MSG_FASTOPEN | libc::MSG_NOSIGNAL,
+                (&raw const addr).cast(),
+                size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut stream = TcpStream::from(sock);
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
+    /// Applies `nono`'s Landlock and static seccomp layers without Bulkhead's
+    /// notifier. This is what remains when a racing thread has won, so it shows
+    /// whether the Landlock port rule covers TCP Fast Open by itself.
+    pub(super) fn run_landlock_fastopen_probe(args: &[String]) -> ExitCode {
+        let port = |index: usize| args.get(index).and_then(|arg| arg.parse::<u16>().ok());
+        let (Some(proxy_port), Some(other_port)) = (port(0), port(1)) else {
+            eprintln!("usage: {PROBE_LANDLOCK_FASTOPEN_FLAG} <proxy_port> <other_port>");
+            return ExitCode::from(2);
+        };
+        let caps = nono::CapabilitySet::new()
+            .proxy_only(proxy_port)
+            .block_dns();
+        if let Err(err) = nono::Sandbox::apply_seccomp(&caps, nono::SeccompOpts::network_baseline())
+        {
+            eprintln!("applying Landlock failed: {err}");
+            return ExitCode::from(3);
+        }
+        // Control: the port rule is active for connect().
+        match TcpStream::connect((Ipv4Addr::LOCALHOST, other_port)) {
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+            other => {
+                eprintln!("connect() to a non-proxy port returned {other:?}");
+                return ExitCode::from(4);
+            }
+        }
+        // Control: Fast Open works on this host.
+        match send_fastopen(proxy_port) {
+            Ok(reply) if reply == "PONG\n" => {}
+            other => {
+                eprintln!("Fast Open to the proxy port returned {other:?}");
+                return ExitCode::from(5);
+            }
+        }
+        match send_fastopen(other_port) {
+            Ok(reply) if reply == "OTHER\n" => println!("not covered (connection opened)"),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => println!("covered ({err})"),
+            other => {
+                eprintln!("Fast Open to a non-proxy port returned {other:?}");
+                return ExitCode::from(6);
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    #[allow(unsafe_code)]
+    fn socket(family: i32, kind: i32) -> std::io::Result<OwnedFd> {
+        // SAFETY: `socket(2)` takes no pointers and returns a fresh FD or -1.
+        unsafe {
+            match libc::socket(family, kind | libc::SOCK_CLOEXEC, 0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                fd => Ok(OwnedFd::from_raw_fd(fd)),
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn socketpair(kind: i32) -> std::io::Result<[OwnedFd; 2]> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two FDs the kernel writes on success.
+        unsafe {
+            let kind = kind | libc::SOCK_CLOEXEC;
+            match libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) {
+                0 => Ok(fds.map(|fd| OwnedFd::from_raw_fd(fd))),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn connect_unix(sock: &UnixStream, path: &Path) -> std::io::Result<()> {
+        let mut addr = libc::sockaddr_un {
+            sun_family: libc::AF_UNIX as libc::sa_family_t,
+            sun_path: [0; 108],
+        };
+        let path = path.as_os_str().as_encoded_bytes();
+        assert!(path.len() < addr.sun_path.len(), "socket path too long");
+        for (slot, byte) in addr.sun_path.iter_mut().zip(path) {
+            *slot = *byte as libc::c_char;
+        }
+        // SAFETY: `addr` is live, NUL-terminated, and passed with its size.
+        let rc = unsafe {
+            libc::connect(
+                sock.as_raw_fd(),
+                (&raw const addr).cast(),
+                size_of_val(&addr) as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
@@ -717,6 +935,8 @@ async fn run_all_conformance_tests() -> Result<(), String> {
                 support.platform, support.details
             );
             adapters.push(Adapter::nono(HeadlessStdio::Inherit)?);
+            #[cfg(target_os = "linux")]
+            report_landlock_fastopen().await?;
         }
         Err(RuntimeError::Unsupported(reason)) => {
             println!(
@@ -786,6 +1006,33 @@ fn test_fd_sweep_in_child_process() -> Result<(), String> {
     if !status.success() {
         return Err(format!("fd-sweep probe failed with status {status}"));
     }
+    Ok(())
+}
+
+/// Prints whether the Landlock port rule alone stops a TCP Fast Open send. The
+/// answer depends on the kernel, so it is reported and not asserted.
+#[cfg(target_os = "linux")]
+async fn report_landlock_fastopen() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let (proxy_port, _, proxy_task) = serve_loopback(b"PONG\n").await?;
+    let (other_port, _, other_task) = serve_loopback(b"OTHER\n").await?;
+    let output = tokio::process::Command::new(exe)
+        .arg(PROBE_LANDLOCK_FASTOPEN_FLAG)
+        .args([proxy_port.to_string(), other_port.to_string()])
+        .output()
+        .await
+        .map_err(|e| format!("failed spawning Fast Open probe: {e}"))?;
+    proxy_task.abort();
+    other_task.abort();
+    if !output.status.success() {
+        return Err(format!("Fast Open probe failed: {output:?}"));
+    }
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    println!(
+        "Landlock port rule without the notifier, sendto(MSG_FASTOPEN) on kernel {}: {}",
+        kernel.trim(),
+        String::from_utf8_lossy(&output.stdout).trim()
+    );
     Ok(())
 }
 
