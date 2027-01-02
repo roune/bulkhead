@@ -1,0 +1,45 @@
+[package]
+name = "bulkhead-cli"
+description = "Developer and governance CLI entrypoint for Bulkhead"
+version.workspace = true
+edition.workspace = true
+# Inherits MSRV 1.95 from bulkhead-runtime (nono = "=0.83.0", RFC-001 OQ-04).
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bulkhead"
+path = "src/main.rs"
+
+[dependencies]
+bulkhead-broker = { path = "../bulkhead-broker" }
+bulkhead-core = { path = "../bulkhead-core" }
+bulkhead-policy = { path = "../bulkhead-policy" }
+bulkhead-runtime = { path = "../bulkhead-runtime", features = ["microsandbox"] }
+bulkhead-watch = { path = "../bulkhead-watch" }
+clap.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "redteam_stage2"
+path = "../../redteam/stage2_conformance.rs"
+
+[lints]
+workspace = true

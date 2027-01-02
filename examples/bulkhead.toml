@@ -1,0 +1,50 @@
+# Minimal declarative policy example for Bulkhead v0.1 (RFC-006 §2).
+#
+# Start in `mode = "audit"` to measure tool calls, token usage, and autonomous
+# minutes before flipping `mode = "enforce"` (verified via `bulkhead policy diff`
+# using `structural_digest`).
+
+[policy]
+schema_version = 1
+id = "eng-dev-minimal"
+version = "0.1.0"
+mode = "audit"
+
+[sandbox]
+runtime = "nono"
+
+[credentials]
+anthropic = { source = "env://ANTHROPIC_API_KEY", inject_header = "x-api-key" }
+
+[[routes]]
+id = "anthropic-inference"
+transport = "pattern_a"
+target = { local_prefix = "/anthropic", origin = "https://api.anthropic.com" }
+match = { methods = ["POST"], paths = ["/v1/messages"], class = "llm", role = "inference" }
+usage_format = "anthropic_messages"
+credential = "anthropic"
+
+[[routes]]
+id = "anthropic-aux"
+transport = "pattern_a"
+target = { local_prefix = "/anthropic", origin = "https://api.anthropic.com" }
+match = { methods = ["GET", "POST"], paths = ["/v1/models", "/v1/messages/count_tokens"], class = "llm", role = "auxiliary" }
+usage_format = "none"
+credential = "anthropic"
+
+[budgets]
+llm = { max_calls = 40, max_input_tokens = 200_000, max_output_tokens = 40_000, on_exhausted = "soft_deny_403" }
+global = { max_autonomous_minutes = 20, on_exhausted = "hard_stop" }
+
+[accounting]
+count_auxiliary_llm_calls = false
+charge_on_upstream_5xx = false
+token_enforcement = "next_request"
+
+[audit]
+state_dir = "~/.local/state/bulkhead"
+failure_mode = "fail_closed"
+
+[telemetry]
+extract_llm_usage = true
+idle_turn_timeout_secs = 30

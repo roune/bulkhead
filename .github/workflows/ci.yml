@@ -64,11 +64,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
-      - name: Check workspace on MSRV 1.85 (excluding quarantined nono runtime)
-        run: cargo check --workspace --exclude bulkhead-runtime --all-targets --locked
+      - name: Check workspace on MSRV 1.85 (excluding quarantined nono runtime and CLI)
+        run: cargo check --workspace --exclude bulkhead-runtime --exclude bulkhead-cli --all-targets --locked
       - uses: dtolnay/rust-toolchain@1.95
-      - name: Check bulkhead-runtime on MSRV 1.95
-        run: cargo check -p bulkhead-runtime --all-targets --locked
+      - name: Check bulkhead-runtime and bulkhead-cli on MSRV 1.95
+        run: cargo check -p bulkhead-runtime -p bulkhead-cli --all-targets --locked
 
   kill-switch:
     name: Kill Switch on Linux (cgroup v2 & stress)
