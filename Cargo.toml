@@ -6,6 +6,7 @@ members = [
     "crates/bulkhead-policy",
     "crates/bulkhead-watch",
     "crates/bulkhead-runtime",
+    "crates/bulkhead-cli",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/roune/bulkhead"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
