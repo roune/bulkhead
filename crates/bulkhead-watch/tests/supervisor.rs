@@ -490,7 +490,8 @@ async fn panicking_launch_is_revoked_and_audited() {
 }
 
 /// Adapter that loses track of its sandbox: `wait` fails or panics. The first
-/// `kill` fails too, and later ones take `kill_delay`. Dropping it does nothing.
+/// `kill` does the same, and later ones take `kill_delay`. Dropping it does
+/// nothing.
 struct BrokenWait {
     child: Arc<SupervisedChild>,
     panics: bool,
@@ -506,7 +507,8 @@ impl SandboxHandle for BrokenWait {
     fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
         Box::pin(async {
             if self.kills.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(RuntimeError::TerminationFailed("busy".to_owned()));
+                assert!(!self.panics, "adapter bug");
+                return Err(RuntimeError::WaitFailed("connection reset".to_owned()));
             }
             tokio::time::sleep(self.kill_delay).await;
             self.child.kill().await
@@ -555,6 +557,64 @@ async fn broken_wait_is_revoked_then_killed() {
             "{case}"
         );
     }
+}
+
+/// Adapter whose root exits by itself, but which then fails to remove the rest
+/// of the tree. `kill` repeats that result, as `NonoRuntime` does.
+struct GaveUp {
+    root: SupervisedChild,
+    kills: Arc<AtomicU32>,
+}
+
+impl GaveUp {
+    fn error() -> RuntimeError {
+        RuntimeError::TerminationFailed("members survived".to_owned())
+    }
+}
+
+impl SandboxHandle for GaveUp {
+    fn pid(&self) -> Option<u32> {
+        self.root.pid()
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Self::error()) })
+    }
+
+    fn wait(&self) -> BoxFuture<'_, Result<SandboxExit, RuntimeError>> {
+        Box::pin(async {
+            self.root.wait().await?;
+            Err(Self::error())
+        })
+    }
+}
+
+/// Repeating the kill cannot help any more, so the report must not wait for it.
+#[tokio::test]
+async fn final_termination_failure_is_reported_without_retries() {
+    let dir = TestDir::new("gave-up");
+    let log = dir.file("audit.jsonl");
+    let command = shell("exit 0", &dir);
+    let switch = KillSwitch::new(|_| {});
+    let kills = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&kills);
+    let report = supervisor(open_sink(&log, &switch), &switch)
+        .run(session_start(), move || async move {
+            let root = command.spawn()?;
+            Ok(Box::new(GaveUp {
+                root,
+                kills: counter,
+            }) as Box<dyn SandboxHandle>)
+        })
+        .await;
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
+    assert_eq!(report.exit_code, 125);
+    assert_eq!(report.runtime_error, Some(GaveUp::error()));
+    assert_eq!(
+        event_names(&verified_events(&log)),
+        ["started", "revoked", "finished"]
+    );
 }
 
 /// Adapter whose first `wait` fails and whose later ones work.

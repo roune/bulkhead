@@ -206,9 +206,6 @@ impl Supervisor {
     /// Those survivors keep running, without their lease. They cannot be killed
     /// from here, because their group ID may be recycled once the adapter has
     /// reaped the root. Emptying the group before reaping is the adapter's job.
-    /// `bulkhead_runtime::NonoRuntime` does not do so yet: it can leave
-    /// processes behind when the root exits by itself and, on macOS, when a
-    /// tree is killed while it is forking.
     ///
     /// Nothing stops other holders of the sink from logging after the final
     /// `SessionFinished` record. When an agent exits by itself, requests still
@@ -738,6 +735,10 @@ fn classify_exit(exit: SandboxExit) -> (TerminationReason, Option<i32>) {
 /// If `wait` fails or panics there is no exit to hear of, so the kill is driven
 /// until one attempt succeeds. That still returns the `wait` failure: a kill
 /// that was delivered is not a confirmed one.
+///
+/// A [`RuntimeError::TerminationFailed`] from `wait` is different: the adapter
+/// has finished its own teardown without success. Once `kill` repeats it, trying
+/// again cannot help.
 async fn kill_until_gone(handle: &dyn SandboxHandle) -> Result<SandboxExit, RuntimeError> {
     let attempt = || no_panic(async { handle.kill().await });
     let deadline = Instant::now() + TEARDOWN_DEADLINE;
@@ -748,9 +749,13 @@ async fn kill_until_gone(handle: &dyn SandboxHandle) -> Result<SandboxExit, Runt
     let mut kill_error = None;
     let mut wait_error = None;
     loop {
-        if delivered {
-            if let Some(err) = wait_error {
-                return Err(err);
+        if let Some(err) = &wait_error {
+            // A panic is not the adapter's verdict, so it does not count as one.
+            let gave_up = matches!(err, RuntimeError::TerminationFailed(_))
+                && *err != adapter_panicked()
+                && kill_error.as_ref() == Some(err);
+            if delivered || gave_up {
+                return Err(err.clone());
             }
         }
         tokio::select! {
