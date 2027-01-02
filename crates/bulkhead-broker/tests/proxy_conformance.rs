@@ -1027,6 +1027,151 @@ async fn uploads_outliving_an_early_response_stay_audited() {
     }
 }
 
+/// Revocation after the upstream finished is told apart from one that cut the
+/// response short, because the upstream will bill for it (RFC-004 §3.3).
+#[tokio::test]
+async fn revocation_after_a_complete_response_is_classified_as_such() {
+    let (addr, _) = early_responder().await;
+    let session = Session::start(&policy(&format!("http://{addr}"), "")).await;
+    let host = session.proxy.local_addr();
+    let mut tcp = TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST /open/u HTTP/1.1\r\nhost: {host}\r\ncontent-length: {}\r\n\r\n",
+        1024 * KIB
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(&vec![b'.'; 512 * KIB]).await.unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"ok") {
+        response.push(tcp.read_u8().await.unwrap());
+    }
+    // The record is still open: it waits for the rest of the upload.
+    session
+        .proxy
+        .lease()
+        .revoke_now(RevocationReason::OperatorCancel);
+    let events = session.finish().await;
+    let reason = DecisionReason::SessionRevokedAfterUpstreamEof;
+    let record = requests(&events)[0];
+    assert!(
+        matches!(
+            record.decision,
+            Decision::RevokedMidStream { reason: r, upstream_complete: true } if r == reason
+        ),
+        "{:?}",
+        record.decision
+    );
+    assert_eq!(record.stream_outcome, Some(reason));
+}
+
+/// `hyper` never polls a body again after its trailers.
+#[tokio::test]
+async fn responses_ending_in_trailers_are_complete() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Serves one connection only, so the second request proves it was reused.
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        for _ in 0..2 {
+            read_head(&mut tcp).await;
+            tcp.write_all(
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                  2\r\nok\r\n0\r\nx-sum: 1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let session = Session::start_with(&policy(&format!("http://{addr}"), ""), |c| {
+        c.limits.response_header_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let mut client = session.client().await;
+    for _ in 0..2 {
+        let response = client.send(Request::get("/open/x"), "").await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(text(response).await, "ok");
+    }
+    let events = session.finish().await;
+    for record in requests(&events) {
+        assert_eq!(
+            record.stream_outcome,
+            Some(DecisionReason::UpstreamCompleted)
+        );
+    }
+}
+
+/// What policy judged is what the upstream receives: same body, same method.
+#[tokio::test]
+async fn unusual_requests_are_forwarded_as_they_were_judged() {
+    let upstream = Upstream::start(|req| async move {
+        let method = req.method().clone();
+        let len = req.into_body().collect().await.unwrap().to_bytes().len();
+        if method == http::Method::HEAD {
+            let head = Response::builder().header("content-length", "1234");
+            return head.body("".into()).unwrap();
+        }
+        Response::new(format!("{method} {len}").into_bytes().into())
+    })
+    .await;
+    let session = Session::start(&policy(&format!("http://{}", upstream.addr), "")).await;
+    let host = session.proxy.local_addr();
+    let mut client = session.client().await;
+    for size in [200 * KIB, 300 * KIB] {
+        let request = Request::get("/open/x").header("transfer-encoding", "chunked");
+        let (tx, body) = channel_body();
+        tokio::spawn(async move {
+            for _ in 0..size / KIB {
+                tx.send(data(vec![b'.'; KIB])).await.unwrap();
+            }
+        });
+        let response = client.send(request, body).await.unwrap();
+        assert_eq!(text(response).await, format!("GET {size}"));
+    }
+    let lowercase = Request::builder().method("get").uri("/open/x");
+    let response = client.send(lowercase, "").await.unwrap();
+    assert_eq!(text(response).await, "GET 0");
+
+    // `hyper` frames this reply by the client's spelling, which is not `HEAD`.
+    let mut tcp = TcpStream::connect(host).await.unwrap();
+    for _ in 0..2 {
+        let head = format!("hEaD /open/x HTTP/1.1\r\nhost: {host}\r\n\r\n");
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\n") {
+            reply.push(tcp.read_u8().await.unwrap());
+        }
+        let reply = String::from_utf8(reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains("content-length: 0"), "{reply}");
+    }
+    assert!(upstream.saw("HEAD /x HTTP/1.1"));
+    session.finish().await;
+}
+
+/// Reading the body of an `Expect` request makes `hyper` answer `100 Continue`,
+/// but after a revocation only the diagnostic may be written.
+#[tokio::test]
+async fn a_tripwire_never_answers_100_continue() {
+    let upstream = Upstream::echo_ok().await;
+    let session = Session::start(&policy(&format!("http://{}", upstream.addr), "")).await;
+    let host = session.proxy.local_addr();
+    let mut tcp = TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST /open/x HTTP/1.1\r\nhost: {host}\r\nexpect: 100-continue\r\n\
+         content-length: 10\r\nx-debug: {}\r\n\r\n",
+        session.placeholder("llm")
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    let _ = tcp.read_to_end(&mut reply).await;
+    let reply = String::from_utf8(reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(session.proxy.lease().is_revoked());
+    assert_eq!(upstream.hits(), 0);
+    session.finish().await;
+}
+
 #[tokio::test]
 async fn one_byte_chunks_are_reassembled_exactly() {
     let upstream = Upstream::start(|req| async move {

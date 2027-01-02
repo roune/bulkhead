@@ -605,7 +605,8 @@ impl Body for MeteredBody {
                 // A chunk that lost the race with revocation is not delivered;
                 // the write gate covers the remaining window to the socket.
                 let revoked = this.shared.lease.is_revoked();
-                if this.received_all() {
+                // Trailers end the message, and `hyper` stops polling there.
+                if frame.is_trailers() || this.received_all() {
                     this.finalize(true);
                 }
                 if revoked {

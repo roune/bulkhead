@@ -500,6 +500,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bulkhead_core::{RevocationReason, SessionId};
+    use http_body::Frame;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncReadExt;
 
     fn blocked(host: &str, ips: &[&str], allow_loopback: bool) -> Option<(String, bool)> {
         let ips: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
@@ -588,5 +593,62 @@ mod tests {
         assert_eq!(host("https://api.example.com"), "api.example.com");
         assert_eq!(host("https://api.example.com:8443"), "api.example.com:8443");
         assert_eq!(host("http://[::1]:9000"), "[::1]:9000");
+    }
+
+    /// Revokes the session while `hyper` is polling it, then yields a chunk, which
+    /// is the one moment cancellation alone cannot stop it from being written.
+    struct RevokingBody(Option<SessionLease>);
+
+    impl Body for RevokingBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            let Some(lease) = self.0.take() else {
+                return Poll::Pending;
+            };
+            lease.revoke_now(RevocationReason::OperatorCancel);
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"late")))))
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_writes_pass_through_the_revocation_gate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let origin = Origin::parse(&origin, true).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let _ = tcp.read_to_end(&mut received).await;
+            received
+        });
+        let lease = SessionLease::new(SessionId::parse("cafebabe").unwrap());
+        let timeout = Duration::from_secs(5);
+        let client = UpstreamClient::new(
+            lease.clone(),
+            Arc::new(SystemResolver),
+            default_tls_config().unwrap(),
+            true,
+            UpstreamTimeouts {
+                connect: timeout,
+                response_headers: timeout,
+            },
+            [origin.clone()],
+            TaskTracker::new(),
+            CancellationToken::new(),
+        );
+        let addrs = client.pin(&origin).await.unwrap();
+        let request = Request::post("/")
+            .body(RevokingBody(Some(lease.clone())))
+            .unwrap();
+        let sent = client.send(&origin, &addrs, request).await;
+        assert!(matches!(sent, Err(UpstreamError::Revoked)));
+        assert!(lease.refused_writes() > 0);
+        let received = String::from_utf8(received.await.unwrap()).unwrap();
+        assert!(!received.contains("late"), "{received}");
     }
 }

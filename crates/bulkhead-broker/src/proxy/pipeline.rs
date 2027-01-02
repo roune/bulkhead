@@ -10,7 +10,7 @@ use bulkhead_core::{
 };
 use bulkhead_policy::{BudgetCheckRequest, BudgetOutcome, CallReservation, LargeBodyAction};
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body::Body;
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
@@ -101,12 +101,16 @@ impl Exchange<'_> {
             &shared.lease,
         ) {
             Ok(None) => {}
-            Ok(Some(tripwire)) => return self.contain(record, tripwire, Some(body)).await,
+            Ok(Some(tripwire)) => {
+                let rest = self.drainable(body);
+                return self.contain(record, tripwire, rest).await;
+            }
             Err(_) => return revoked_response(shared, self.conn),
         }
         let verdict = self.evaluate();
         if matches!(verdict, Decision::Tripwire { .. }) {
-            return self.contain(record, verdict, Some(body)).await;
+            let rest = self.drainable(body);
+            return self.contain(record, verdict, rest).await;
         }
 
         let scan_limit = shared.policy.config().accounting.max_buffered_scan_bytes;
@@ -279,7 +283,10 @@ impl Exchange<'_> {
             None => None,
         };
 
-        let Ok(uri) = upstream_uri(&self.canonical.meta.path, &self.parts.uri) else {
+        // The upstream must see the method that was judged: parsing ignores case.
+        let method = Method::from_bytes(self.canonical.meta.method.as_str().as_bytes());
+        let uri = upstream_uri(&self.canonical.meta.path, &self.parts.uri);
+        let (Ok(method), Ok(uri)) = (method, uri) else {
             let refunded = reservation.refund_on_transport_error();
             return self
                 .bad_gateway(record, 502, "upstream_unavailable", refunded)
@@ -293,7 +300,7 @@ impl Exchange<'_> {
             declared_len,
         );
         let mut request = Request::new(upload);
-        *request.method_mut() = self.parts.method.clone();
+        *request.method_mut() = method;
         *request.uri_mut() = uri;
         *request.headers_mut() = upstream_headers(
             self.parts.headers.clone(),
@@ -301,6 +308,14 @@ impl Exchange<'_> {
             injected,
             self.taps_usage(),
         );
+        // Without this, `hyper` sends a `GET` or `HEAD` body of unknown length as
+        // an empty one.
+        if request.body().size_hint().exact().is_none() {
+            request.headers_mut().insert(
+                http::header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+        }
 
         // Stage 7: forward. The connection task races this whole future against
         // revocation; dropping it commits `record` and retains `reservation`.
@@ -348,8 +363,9 @@ impl Exchange<'_> {
         );
         strip_connection_headers(&mut head.headers);
         // `hyper` requires an explicit length to match the body it is given,
-        // which only a `HEAD` response may legitimately contradict.
-        if self.parts.method != http::Method::HEAD {
+        // which only a `HEAD` response may legitimately contradict. It goes by the
+        // client's spelling of the method, and so must this.
+        if self.parts.method != Method::HEAD {
             if let Some(len) = declared_length(&head.headers) {
                 if body.size_hint().exact() != Some(len) {
                     head.headers.remove(http::header::CONTENT_LENGTH);
@@ -450,6 +466,12 @@ impl Exchange<'_> {
         self.canonical
             .route
             .map_or_else(LargeBodyAction::default, |r| r.large_body)
+    }
+
+    /// The unread body to drain before a diagnostic `403`, unless reading it would
+    /// make `hyper` send `100 Continue` on a session that is already revoked.
+    fn drainable(&self, body: Incoming) -> Option<Incoming> {
+        (!self.parts.headers.contains_key(http::header::EXPECT)).then_some(body)
     }
 
     /// Reserves pre-flight buffer space so concurrent uploads cannot grow the
