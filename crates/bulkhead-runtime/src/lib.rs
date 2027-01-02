@@ -6,6 +6,11 @@
 //! so `bulkhead-core`, policy, broker, and audit crates remain uncoupled from
 //! its dependency tree and MSRV (RFC-001 `OQ-04`).
 //!
+//! The optional `microsandbox` feature adds `MicrosandboxRuntime`, a second
+//! adapter that runs the command inside a Linux microVM on Apple's Hypervisor
+//! framework (RFC-003). It drives an installed `msb` executable and pulls in no
+//! additional crates.
+//!
 //! # Single-Threaded Re-Exec Launcher Pattern (RFC-001 §5)
 //!
 //! `nono::Sandbox::apply_auto` / `Sandbox::apply_seccomp` allocates on the heap
@@ -31,11 +36,15 @@
 pub mod env;
 pub mod fd;
 pub mod launcher;
+#[cfg(feature = "microsandbox")]
+pub mod microsandbox;
 pub mod profile;
 pub mod pty;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod seccomp_proxy;
+#[cfg(target_os = "linux")]
+mod unix_socket_filter;
 
 pub use env::{
     build_scrubbed_env, default_sandbox_path, is_denied_env_key, is_runtime_managed_env_key,
@@ -48,6 +57,8 @@ pub use launcher::{
     exec_sandboxed, exec_sandboxed_from_fd, parse_reexec_args, read_config_from_fd,
     try_run_reexec_entrypoint,
 };
+#[cfg(feature = "microsandbox")]
+pub use microsandbox::{MicrosandboxHandle, MicrosandboxRuntime, MicrosandboxRuntimeConfig};
 pub use profile::{
     PathValidationContext, ValidatedProfile, baseline_system_read_dirs, baseline_system_read_files,
     build_capability_set, resolve_scoped_tool_dir, validate_and_plan_profile,

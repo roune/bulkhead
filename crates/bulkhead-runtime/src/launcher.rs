@@ -22,8 +22,8 @@
 //! 6. Apply the irreversible OS sandbox (macOS Seatbelt via
 //!    `Sandbox::apply_auto`; Linux Landlock V4+ + static seccomp TCP-only
 //!    baseline via `Sandbox::apply_seccomp(..., SeccompOpts::network_baseline())`
-//!    plus optional `install_seccomp_proxy_filter` loopback destination-IP and
-//!    `AF_UNIX` mediation handoff).
+//!    plus a static filter refusing `AF_UNIX` socket creation and the
+//!    `install_seccomp_proxy_filter` destination mediation handoff).
 //! 7. Replace the process image via `CommandExt::exec()`.
 
 use std::convert::Infallible;
@@ -407,17 +407,22 @@ fn apply_linux_sandbox_and_sweep(
     //    seccomp TcpOnly baseline (denies UDP/53, raw sockets, io_uring).
     apply_os_sandbox(caps)?;
 
-    // 2. Layer seccomp-notify proxy filter trapping connect/bind/sendto/
+    // 2. Refuse AF_UNIX socket creation (except stream/seqpacket pairs), which
+    //    the address check in step 3 cannot enforce against a racing thread.
+    //    The launcher itself only needs pipes from here on, and a failure still
+    //    reaches `NonoRuntime::spawn` because the handoff has not happened yet.
+    crate::unix_socket_filter::install()?;
+
+    // 3. Layer seccomp-notify proxy filter trapping connect/bind/sendto/
     //    sendmsg/sendmmsg so the parent supervisor confines destination IPs
-    //    strictly to loopback (127.0.0.1 / ::1) on `proxy_port` and blocks
-    //    ungranted AF_UNIX sockets.
+    //    strictly to loopback (127.0.0.1 / ::1) on `proxy_port`.
     let notify_fd = nono::sandbox::install_seccomp_proxy_filter(false).map_err(|e| {
         RuntimeError::LaunchFailed(format!(
             "failed to install Linux seccomp-notify proxy filter: {e}"
         ))
     })?;
 
-    // 3. Send notify_fd number to parent (write(2) is not trapped by seccomp)
+    // 4. Send notify_fd number to parent (write(2) is not trapped by seccomp)
     //    and wait for parent to extract it via pidfd_getfd(2) and start the
     //    mediator thread.
     let notify_num: i32 = notify_fd.as_raw_fd();

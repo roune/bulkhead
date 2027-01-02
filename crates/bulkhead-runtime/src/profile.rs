@@ -937,7 +937,7 @@ fn push_canonical_and_lexical(list: &mut Vec<PathBuf>, path: &Path) {
 
 /// Returns `true` if `a` and `b` are equal, or either is an ancestor of the
 /// other.
-fn paths_overlap(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
