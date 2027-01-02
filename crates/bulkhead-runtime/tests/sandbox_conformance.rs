@@ -25,10 +25,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -40,7 +40,11 @@ use bulkhead_runtime::{
     HeadlessStdio, MicrosandboxRuntime, MicrosandboxRuntimeConfig, NonoRuntime, NonoRuntimeConfig,
     check_platform_support, sweep_fds_from, try_run_reexec_entrypoint,
 };
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::openpty;
 use nix::sys::signal::{Signal, kill};
+use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
 use nix::unistd::Pid;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -53,6 +57,23 @@ const PROBE_HEARTBEAT_FLAG: &str = "--probe-heartbeat";
 const PROBE_INTERACTIVE_TTY_FLAG: &str = "--probe-interactive-tty";
 #[cfg(target_os = "linux")]
 const PROBE_LANDLOCK_FASTOPEN_FLAG: &str = "--probe-landlock-fastopen";
+const PROBE_LINES_FLAG: &str = "--probe-lines";
+const PROBE_SLOW_READER_FLAG: &str = "--probe-slow-reader";
+
+/// Re-executes this binary as a supervisor whose stdout the test controls:
+/// `<flag> <adapter name> <scenario>`.
+const SUPERVISOR_FLAG: &str = "--supervisor";
+const SCENARIO_STALLED_STDOUT: &str = "stalled-stdout";
+const SCENARIO_STALLED_TERMINAL: &str = "stalled-terminal";
+const SCENARIO_FINAL_OUTPUT: &str = "final-output";
+const SCENARIO_LARGE_PASTE: &str = "large-paste";
+
+/// Lines written in the final-output scenario, several times what a PTY and a
+/// pipe buffer together.
+const FINAL_OUTPUT_LINES: usize = 20_000;
+
+/// Lines pasted in the large-paste scenario, likewise.
+const PASTE_LINES: usize = 20_000;
 
 const HOST_SECRET_ENV_KEY: &str = "BULKHEAD_TEST_HOST_SECRET";
 const PROXY_URL_ENV_KEY: &str = "BULKHEAD_TEST_PROXY_URL";
@@ -93,6 +114,9 @@ fn main() -> ExitCode {
             PROBE_INTERACTIVE_TTY_FLAG => return run_interactive_tty_probe(&args[2..]),
             #[cfg(target_os = "linux")]
             PROBE_LANDLOCK_FASTOPEN_FLAG => return linux::run_landlock_fastopen_probe(&args[2..]),
+            PROBE_LINES_FLAG => return run_lines_probe(&args[2..]),
+            PROBE_SLOW_READER_FLAG => return run_slow_reader_probe(&args[2..]),
+            SUPERVISOR_FLAG => return run_supervisor(&args[2..]),
             _ => {}
         }
     }
@@ -255,6 +279,272 @@ fn run_interactive_tty_probe(args: &[String]) -> ExitCode {
         return ExitCode::from(5);
     }
     ExitCode::SUCCESS
+}
+
+/// Writes the given number of numbered lines to stdout.
+fn run_lines_probe(args: &[String]) -> ExitCode {
+    let Some(count) = args.first().and_then(|raw| raw.parse::<usize>().ok()) else {
+        eprintln!("usage: {PROBE_LINES_FLAG} <count>");
+        return ExitCode::from(2);
+    };
+    let mut out = std::io::stdout().lock();
+    for n in 0..count {
+        if writeln!(out, "line {n}").is_err() {
+            return ExitCode::from(3);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn numbered_lines(count: usize) -> Vec<u8> {
+    (0..count)
+        .flat_map(|n| format!("line {n}\n").into_bytes())
+        .collect()
+}
+
+/// Puts its terminal into raw mode, creates `<dir>/ready`, and lets input back
+/// up before reading it slowly. Fails unless it receives exactly
+/// `numbered_lines(PASTE_LINES)`, and leaves the reason in `<dir>/error`.
+fn run_slow_reader_probe(args: &[String]) -> ExitCode {
+    let Some(dir) = args.first().map(Path::new) else {
+        eprintln!("usage: {PROBE_SLOW_READER_FLAG} <dir>");
+        return ExitCode::from(2);
+    };
+    let read_paste = || -> Result<(), String> {
+        let stdin = std::io::stdin();
+        let mut raw = tcgetattr(&stdin).map_err(|e| format!("tcgetattr failed: {e}"))?;
+        cfmakeraw(&mut raw);
+        tcsetattr(&stdin, SetArg::TCSANOW, &raw).map_err(|e| format!("tcsetattr failed: {e}"))?;
+        fs::write(dir.join("ready"), "").map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(500));
+
+        let expected = numbered_lines(PASTE_LINES);
+        let mut buf = [0u8; 512];
+        let mut received = 0;
+        while received < expected.len() {
+            let n = nix::unistd::read(&stdin, &mut buf).map_err(|e| format!("read failed: {e}"))?;
+            if n == 0 || !expected[received..].starts_with(&buf[..n]) {
+                return Err(format!("input differs within {n} bytes of byte {received}"));
+            }
+            received += n;
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    };
+    match read_paste() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            let _ = fs::write(dir.join("error"), msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Terminal installed as this process's stdin, with the test as its user.
+struct HostTerminal {
+    keyboard: fs::File,
+    _slave: OwnedFd,
+}
+
+impl HostTerminal {
+    fn install() -> Result<Self, String> {
+        let pty = openpty(None, None).map_err(|e| format!("openpty failed: {e}"))?;
+        nix::unistd::dup2_stdin(&pty.slave).map_err(|e| format!("dup2 failed: {e}"))?;
+        for fd in [&pty.master, &pty.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(|e| e.to_string())?;
+        }
+        fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|e| e.to_string())?;
+        Ok(Self {
+            keyboard: pty.master.into(),
+            _slave: pty.slave,
+        })
+    }
+
+    /// Types as much of `input` as the terminal accepts right now.
+    fn type_some(&mut self, input: &[u8]) -> Result<usize, String> {
+        match self.keyboard.write(input) {
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(0),
+            Err(err) => Err(format!("typing failed: {err}")),
+        }
+    }
+}
+
+/// Runs one scenario in a supervisor process of its own, because the PTY proxy
+/// uses the process-wide stdin and stdout. Reports only through stderr and the exit
+/// code.
+fn run_supervisor(args: &[String]) -> ExitCode {
+    let [name, scenario] = args else {
+        eprintln!("usage: {SUPERVISOR_FLAG} <adapter> <scenario>");
+        return ExitCode::from(2);
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    let result = rt.block_on(async {
+        let adapter = match name.as_str() {
+            "nono" => Adapter::nono(HeadlessStdio::Null)?,
+            _ => Adapter::microsandbox().await?,
+        };
+        match scenario.as_str() {
+            SCENARIO_STALLED_STDOUT => kill_while_stalled(&adapter, None).await,
+            SCENARIO_STALLED_TERMINAL => {
+                kill_while_stalled(&adapter, Some(HostTerminal::install()?)).await
+            }
+            SCENARIO_LARGE_PASTE => paste_to_slow_reader(&adapter, HostTerminal::install()?).await,
+            SCENARIO_FINAL_OUTPUT => exit_after_output(&adapter).await,
+            other => Err(format!("unknown scenario {other:?}")),
+        }
+    });
+    if let Err(msg) = result {
+        eprintln!("supervisor [{name}] {scenario}: {msg}");
+        // Skips dropping the Tokio runtime, which may be what is stuck.
+        std::process::exit(1);
+    }
+    let t0 = Instant::now();
+    drop(rt);
+    if t0.elapsed() > Duration::from_secs(1) {
+        eprintln!(
+            "supervisor [{name}]: dropping the Tokio runtime took {:?}",
+            t0.elapsed()
+        );
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Floods stdout, which nobody reads, and types into `terminal`, which the
+/// program does not read. Then requires prompt `kill()` and `wait()`.
+async fn kill_while_stalled(
+    adapter: &Adapter,
+    mut terminal: Option<HostTerminal>,
+) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![PROBE_LINES_FLAG.to_owned(), usize::MAX.to_string()],
+    )?;
+    spec.interactive = true;
+    let handle = adapter.spawn(spec).await?;
+
+    // Both directions have backed up once nothing has moved for a while.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut full_since = None;
+    while full_since.is_none_or(|since: Instant| since.elapsed() < Duration::from_millis(300)) {
+        if Instant::now() >= deadline {
+            let _ = handle.kill().await;
+            return Err("timed out waiting for input and output to back up".to_owned());
+        }
+        let typed = match &mut terminal {
+            Some(terminal) => terminal.type_some(&b"typed\n".repeat(64))?,
+            None => 0,
+        };
+        if typed > 0 || stdout_is_writable()? {
+            full_since = None;
+        } else {
+            full_since.get_or_insert_with(Instant::now);
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let t0 = Instant::now();
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, handle.kill())
+        .await
+        .map_err(|_| format!("kill() still pending after {limit:?}"))?
+        .map_err(|e| format!("kill() failed after {:?}: {e}", t0.elapsed()))?;
+    let killed = t0.elapsed();
+    let exit = tokio::time::timeout(limit, handle.wait())
+        .await
+        .map_err(|_| format!("wait() still pending after {limit:?}"))?
+        .map_err(|e| format!("wait() failed after {:?}: {e}", t0.elapsed()))?;
+    let elapsed = t0.elapsed();
+    if exit.signal != Some(libc::SIGKILL) {
+        return Err(format!("expected SIGKILL (9), got {exit:?}"));
+    }
+    if elapsed > Duration::from_secs(1) {
+        return Err(format!(
+            "kill() took {killed:?}, and wait() returned after {elapsed:?}"
+        ));
+    }
+    eprintln!(
+        "[{}] unread stdout{}: kill() took {killed:?}, wait() returned after {elapsed:?}",
+        adapter.runtime.name(),
+        if terminal.is_some() { " and input" } else { "" }
+    );
+    Ok(())
+}
+
+/// Pastes more than all buffers hold into a program that reads slowly.
+async fn paste_to_slow_reader(adapter: &Adapter, mut terminal: HostTerminal) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let dir = dirs.workspace();
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![PROBE_SLOW_READER_FLAG.to_owned(), path_arg(&dir)],
+    )?;
+    spec.interactive = true;
+    let handle = adapter.spawn(spec).await?;
+
+    let paste = numbered_lines(PASTE_LINES);
+    let mut typed = 0;
+    let transfer = async {
+        // The program would lose input that arrives before it is in raw mode.
+        while !dir.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while typed < paste.len() {
+            typed += terminal.type_some(&paste[typed..])?;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        handle
+            .wait()
+            .await
+            .map_err(|e| format!("wait() failed: {e}"))
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), transfer).await;
+    let reason = fs::read_to_string(dir.join("error")).unwrap_or_default();
+    match result {
+        Ok(Ok(exit)) if exit.exit_code == Some(0) => Ok(()),
+        Ok(Ok(exit)) => Err(format!("slow reader failed: {exit:?} {reason}")),
+        Ok(Err(err)) => Err(err),
+        Err(_) => {
+            let _ = handle.kill().await;
+            Err(format!(
+                "timed out after typing {typed} of {} bytes {reason}",
+                paste.len()
+            ))
+        }
+    }
+}
+
+fn stdout_is_writable() -> Result<bool, String> {
+    let stdout = std::io::stdout();
+    let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLOUT)];
+    poll(&mut fds, PollTimeout::ZERO)
+        .map(|ready| ready > 0)
+        .map_err(|e| format!("polling stdout failed: {e}"))
+}
+
+/// Runs an interactive program that exits right after its last line.
+async fn exit_after_output(adapter: &Adapter) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![PROBE_LINES_FLAG.to_owned(), FINAL_OUTPUT_LINES.to_string()],
+    )?;
+    spec.interactive = true;
+    let handle = adapter.spawn(spec).await?;
+    let exit = tokio::time::timeout(Duration::from_secs(20), handle.wait())
+        .await
+        .map_err(|_| "wait() timed out".to_owned())?
+        .map_err(|e| format!("wait() failed: {e}"))?;
+    if exit.exit_code != Some(0) {
+        return Err(format!("line writer exited non-zero: {exit:?}"));
+    }
+    Ok(())
 }
 
 /// How a sandbox makes a forbidden resource unavailable.
@@ -980,6 +1270,12 @@ async fn run_all_conformance_tests() -> Result<(), String> {
         test_interactive_pty(adapter)
             .await
             .map_err(context("interactive"))?;
+        test_with_unread_stdout(adapter, SCENARIO_STALLED_STDOUT)
+            .map_err(context("unread stdout"))?;
+        test_with_unread_stdout(adapter, SCENARIO_STALLED_TERMINAL)
+            .map_err(context("unread stdout and input"))?;
+        test_with_unread_stdout(adapter, SCENARIO_LARGE_PASTE).map_err(context("large paste"))?;
+        test_final_output(adapter).map_err(context("final output"))?;
         println!(
             "[{name}] conformance passed (setsid() descendants contained on kill: {})",
             adapter.contains_detached
@@ -1255,4 +1551,58 @@ async fn test_interactive_pty(adapter: &Adapter) -> Result<(), String> {
         return Err(format!("unexpected interactive PTY marker: {content:?}"));
     }
     Ok(())
+}
+
+/// Starts this binary as a supervisor with a pipe as its stdout.
+fn start_supervisor(adapter: &Adapter, scenario: &str) -> Result<Child, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    Command::new(exe)
+        .args([SUPERVISOR_FLAG, adapter.runtime.name(), scenario])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to start supervisor: {e}"))
+}
+
+/// Runs a scenario while nobody reads the supervisor's stdout.
+fn test_with_unread_stdout(adapter: &Adapter, scenario: &str) -> Result<(), String> {
+    let mut supervisor = start_supervisor(adapter, scenario)?;
+    // Keeps the read end open, so the pipe fills up instead of breaking.
+    let _unread = supervisor.stdout.take();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match supervisor.try_wait().map_err(|e| e.to_string())? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(format!("supervisor failed: {status}")),
+            None if Instant::now() >= deadline => {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+                return Err("supervisor did not finish".to_owned());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Everything a program writes before exiting reaches a stdout that is read.
+fn test_final_output(adapter: &Adapter) -> Result<(), String> {
+    let output = start_supervisor(adapter, SCENARIO_FINAL_OUTPUT)?
+        .wait_with_output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("supervisor failed: {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    for n in 0..FINAL_OUTPUT_LINES {
+        // macOS can repeat the `\r` it inserts when the PTY's queue is full.
+        let line = lines.next().map(|line| line.trim_end_matches('\r'));
+        if line != Some(format!("line {n}").as_str()) {
+            return Err(format!("line {n} of {FINAL_OUTPUT_LINES} reads {line:?}"));
+        }
+    }
+    match lines.next() {
+        None => Ok(()),
+        extra => Err(format!("unexpected trailing output: {extra:?}")),
+    }
 }
