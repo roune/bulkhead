@@ -71,6 +71,21 @@ impl Default for NonoRuntimeConfig {
 
 /// Local OS sandbox [`Runtime`] adapter embedding `nono` via an
 /// async-signal-safe single-threaded re-exec launcher (RFC-001 §5).
+///
+/// # Requirements on the host process
+///
+/// The adapter must be the only one to reap the sandbox's root process. While a
+/// sandbox is running, the host process must not:
+///
+/// - set `SIGCHLD` to `SIG_IGN` or use `SA_NOCLDWAIT`, which makes the kernel
+///   reap children by itself. [`Runtime::spawn`] replaces a disposition that was
+///   in place before the first spawn, but Tokio installs its handler only once
+///   per process, so a later change is not corrected.
+/// - wait for arbitrary children, for example with `waitpid(-1)`.
+///
+/// Otherwise [`SandboxHandle::wait`] fails with [`RuntimeError::WaitFailed`],
+/// and background processes of the sandbox can keep running, because its process
+/// group can no longer be signalled safely.
 #[derive(Debug, Clone, Default)]
 pub struct NonoRuntime {
     config: NonoRuntimeConfig,
@@ -320,9 +335,7 @@ impl NonoRuntime {
         //    active before the target executable runs.
         #[cfg(target_os = "linux")]
         let seccomp_mediator =
-            match complete_linux_seccomp_handoff(root.pid(), handoff_r, ack_w, spec.proxy_port)
-                .await
-            {
+            match complete_linux_seccomp_handoff(&root, handoff_r, ack_w, spec.proxy_port).await {
                 Ok(mediator) => Some(mediator),
                 Err(err) => {
                     kill_and_reap(&root).await;
@@ -364,7 +377,7 @@ impl NonoRuntime {
 
 #[cfg(target_os = "linux")]
 async fn complete_linux_seccomp_handoff(
-    pid: u32,
+    root: &RootProcess,
     handoff_r: std::os::fd::OwnedFd,
     ack_w: std::os::fd::OwnedFd,
     proxy_port: u16,
@@ -420,7 +433,8 @@ async fn complete_linux_seccomp_handoff(
     .await
     .map_err(|e| RuntimeError::LaunchFailed(format!("seccomp handoff task panicked: {e}")))??;
 
-    let notify_fd = extract_child_fd(pid, child_notify_raw)?;
+    // The launcher may have died since, so never look up a PID that was reaped.
+    let notify_fd = root.with_reserved_pid(|pid| extract_child_fd(pid, child_notify_raw))?;
     let mut mediator = SeccompProxyMediator::start(notify_fd, proxy_port)?;
 
     // Signal the child launcher that the mediator is active and it may close
@@ -468,6 +482,9 @@ fn attach_inherited_fds_pre_exec<const N: usize>(cmd: &mut Command, fds: [RawFd;
 /// remains, whether the root was killed or exited by itself, and fails if a
 /// member survives `SIGKILL`. Descendants that leave the group with `setsid()`
 /// or `setpgid()` are not tracked (`OQ-01`).
+///
+/// Once `wait()` has a result, `kill()` sends no signal. It returns `Ok(())`
+/// after a clean exit, and otherwise the error that `wait()` reports.
 pub struct NonoSandboxHandle {
     pid: u32,
     kill_tx: mpsc::Sender<oneshot::Sender<Result<(), RuntimeError>>>,
@@ -490,14 +507,18 @@ impl SandboxHandle for NonoSandboxHandle {
     fn kill(&self) -> BoxFuture<'_, Result<(), RuntimeError>> {
         Box::pin(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
-            // If the actor channel is closed, the child has already exited and
-            // been reaped; returning Ok(()) avoids any PID-reuse hazard.
-            if self.kill_tx.send(reply_tx).await.is_err() {
-                return Ok(());
+            if self.kill_tx.send(reply_tx).await.is_ok()
+                && let Ok(res) = reply_rx.await
+            {
+                return res;
             }
-            match reply_rx.await {
-                Ok(res) => res,
-                Err(_) => Ok(()),
+            // The actor is gone, so nothing may be signalled from here.
+            match &*self.exit_rx.borrow() {
+                Some(Err(err)) => Err(err.clone()),
+                Some(Ok(_)) => Ok(()),
+                // The Tokio runtime shut down before the root was reaped.
+                // Dropping the actor's `RootProcess` kills the group.
+                None => Ok(()),
             }
         })
     }
@@ -562,9 +583,10 @@ fn spawn_child_actor(
             let _ = tokio::task::spawn_blocking(move || mediator.shutdown()).await;
         }
 
-        // Close kill_rx and publish final exit status to all waiters.
-        kill_rx.close();
+        // Publish the exit status before `kill_rx` closes, so that a `kill()`
+        // that finds the channel closed also finds the result.
         let _ = exit_tx.send(Some(final_result));
+        drop(kill_rx);
     });
 
     NonoSandboxHandle {
@@ -729,6 +751,73 @@ mod tests {
 
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
         ensure_private_dir_owned_by_self(&bad).unwrap();
+    }
+
+    fn handle_for(root: RootProcess) -> NonoSandboxHandle {
+        spawn_child_actor(
+            root,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            SessionDirGuard::new(PathBuf::new(), false),
+        )
+    }
+
+    /// Process that a recycled root PID could belong to.
+    fn stranger() -> std::process::Child {
+        Command::new("/bin/sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn kill_after_exit_repeats_a_reported_failure_without_signalling() {
+        let clean = SandboxExit {
+            exit_code: Some(0),
+            signal: None,
+        };
+        let survivors = RuntimeError::TerminationFailed("survivors".to_owned());
+        let mut stranger = stranger();
+        for exit in [Ok(clean), Err(survivors)] {
+            let handle = handle_for(RootProcess::reaped(stranger.id(), exit.clone()));
+            assert_eq!(handle.wait().await, exit);
+            for _ in 0..2 {
+                assert_eq!(handle.kill().await, exit.clone().map(drop));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let status = stranger.try_wait().unwrap();
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        assert_eq!(status, None, "stranger was killed");
+    }
+
+    /// Without the check this copies a descriptor out of the stranger.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn seccomp_handoff_refuses_a_root_that_was_reaped() {
+        let mut stranger = stranger();
+        let root = RootProcess::reaped(
+            stranger.id(),
+            Ok(SandboxExit {
+                exit_code: Some(126),
+                signal: None,
+            }),
+        );
+        let (handoff_r, handoff_w) = create_cloexec_pipe().unwrap();
+        let (_ack_r, ack_w) = create_cloexec_pipe().unwrap();
+        // The launcher sent its descriptor number, then died.
+        std::fs::File::from(handoff_w)
+            .write_all(&0_i32.to_ne_bytes())
+            .unwrap();
+        let result = complete_linux_seccomp_handoff(&root, handoff_r, ack_w, 18080).await;
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("already exited"), "{err}");
     }
 
     #[tokio::test]

@@ -53,6 +53,10 @@ pub fn is_loopback_proxy_sockaddr(info: &SockaddrInfo, proxy_port: u16) -> bool 
 
 /// Extracts `child_raw_fd` from `child_pid` using `pidfd_open(2)` +
 /// `pidfd_getfd(2)` and marks the resulting descriptor `FD_CLOEXEC`.
+///
+/// The caller must keep `child_pid` from being reaped during the call.
+/// Otherwise the PID may have been recycled, and the descriptor would come from
+/// an unrelated process.
 #[allow(unsafe_code)]
 pub fn extract_child_fd(child_pid: u32, child_raw_fd: RawFd) -> Result<OwnedFd, RuntimeError> {
     if child_raw_fd < 0 {

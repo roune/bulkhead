@@ -92,6 +92,25 @@ impl RootProcess {
         self.shared.pid.as_raw_nonzero().get().unsigned_abs()
     }
 
+    /// Runs `lookup` with the root's PID while that PID is guaranteed to belong
+    /// to the root, or fails without running it if the root has exited.
+    ///
+    /// The reaper cannot free the PID until `lookup` returns, so keep it short.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn with_reserved_pid<T>(
+        &self,
+        lookup: impl FnOnce(u32) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let root_exited = self.shared.lock();
+        if *root_exited {
+            return Err(RuntimeError::LaunchFailed(format!(
+                "sandbox root {} has already exited",
+                self.shared.pid
+            )));
+        }
+        lookup(self.pid())
+    }
+
     /// Sends `SIGKILL` to the process group and the root. Does nothing once the
     /// root has exited, because the reaper then takes care of the group.
     pub(crate) fn kill(&self) -> Result<(), RuntimeError> {
@@ -111,6 +130,20 @@ impl RootProcess {
                 "sandbox reaper thread ended without reporting a status".to_owned(),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+impl RootProcess {
+    /// A root that was reaped with `exit`, and whose ID now belongs to `pid`.
+    pub(crate) fn reaped(pid: u32, exit: Result<SandboxExit, RuntimeError>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                pid: Pid::from_raw(pid.cast_signed()).unwrap(),
+                root_exited: Mutex::new(true),
+            }),
+            exit_rx: watch::channel(Some(exit)).1,
+        }
     }
 }
 
@@ -309,6 +342,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pid_lookup_runs_only_while_the_root_is_unreaped() {
+        let root = RootProcess::spawn(&mut sleeper()).unwrap();
+        assert_eq!(root.with_reserved_pid(Ok).unwrap(), root.pid());
+
+        // A reap that becomes due during the lookup has to wait for it.
+        root.with_reserved_pid(|pid| {
+            kill_process(root.shared.pid, Signal::KILL).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(is_running(root.shared.pid), "pid {pid} was freed");
+            Ok(())
+        })
+        .unwrap();
+
+        root.wait().await.unwrap();
+        let refused = root.with_reserved_pid(|_| -> Result<(), _> { panic!("lookup ran") });
+        assert!(matches!(refused, Err(RuntimeError::LaunchFailed(_))));
+    }
+
+    #[tokio::test]
     async fn kill_reaches_a_root_that_leads_no_group_yet() {
         let mut command = Command::new("/bin/sleep");
         command.arg("300").stdin(Stdio::null());
@@ -322,7 +374,8 @@ mod tests {
     async fn background_members_are_gone_when_the_root_exits_by_itself() {
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "trap '' HUP; sleep 300 & sleep 300 & exit 7"])
+            // Outlives the checks below, but not for long if one fails.
+            .args(["-c", "trap '' HUP; sleep 10 & sleep 10 & exit 7"])
             .stdin(Stdio::null())
             .process_group(0);
         let root = RootProcess::spawn(&mut command).unwrap();
