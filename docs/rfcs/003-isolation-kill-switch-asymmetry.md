@@ -128,18 +128,28 @@ Denied flows never reach the broker, so they produce no audit event. This is als
 
 ### 5.1 What `nono` enforces today
 
-`NonoRuntime` requires Landlock ABI V4 (kernel 6.7) and fails closed below it. Landlock restricts files and TCP ports, a static seccomp filter refuses UDP and raw sockets, and a seccomp notifier restricts destinations to loopback and refuses `AF_UNIX` connections.
+`NonoRuntime` requires Landlock ABI V4 (kernel 6.7) and fails closed below it. Landlock restricts files and TCP ports, static seccomp filters refuse UDP, raw, and `AF_UNIX` sockets, and a seccomp notifier restricts destinations to loopback.
 
-CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw DNS over UDP and TCP, `getaddrinfo`, `AF_UNIX` listeners inside and outside the workspace, and the `systemd-resolved`, `nscd`, and D-Bus sockets. On the CI runner the `systemd-resolved` and D-Bus sockets accepted connections from outside the sandbox and refused them inside; `nscd` was not running.
+CI runs the conformance suite on `ubuntu-26.04`, where Landlock reports ABI V8 and `nono` enforces V6. The suite covers direct IPv4 and IPv6 TCP, an external address on the proxy port, raw DNS over UDP and TCP, `getaddrinfo`, creation of `AF_UNIX` sockets, `AF_UNIX` listeners inside and outside the workspace, and the `systemd-resolved`, `nscd`, and D-Bus sockets. On the CI runner the `systemd-resolved` and D-Bus sockets accepted connections from outside the sandbox and refused them inside; `nscd` was not running.
 
 Two gaps remain:
 
 - **Teardown.** The adapter signals a process group, so `setsid()` escapes it as on macOS. The suite asserts this, so a future fix has to update the expectation.
-- **Destination check.** The notifier reads the socket address from the caller's memory and then lets the system call continue. Another thread can change the address in between, which exposes two things:
-  - An external host listening on the session's proxy port. Landlock still restricts the port for `connect()`; whether it also covers a TCP Fast Open `sendto()` was not tested.
-  - Host pathname `AF_UNIX` sockets. The notifier does not check the socket's own domain, so a program can present a loopback address for an `AF_UNIX` socket and then swap in a path. Landlock ABI V6 scopes abstract sockets only. Winning this race reaches any host pathname socket the user can open. `systemd-resolved` is a DNS channel. The user's D-Bus and systemd instance, a container engine socket, or `ssh-agent` can amount to leaving the sandbox.
+- **Destination check.** The notifier reads the socket address from the caller's memory and then lets the system call continue. Another thread can change the address in between, which exposes an external host listening on the session's proxy port. Landlock still restricts the port. With the notifier left out, it refused both `connect()` and a TCP Fast Open `sendto()` to another port on the CI kernel (`7.0.0-1024-azure`). Fast Open was not tested on older kernels; if Landlock misses it there, the gap covers any TCP port. The race itself was not attempted.
 
-  The `AF_UNIX` swap was reproduced once on the guest kernel, with a minimal notifier, a forced ordering, and a test socket. It was not attempted against `NonoRuntime` or the services named above, and how often the race can be won was not measured.
+The same race also reached host pathname `AF_UNIX` sockets until a static filter was added. The notifier does not check the socket's own domain, and Landlock ABI V6 scopes abstract sockets only, so a program could present a loopback address for an `AF_UNIX` socket and then swap in the path of `systemd-resolved`, the user's D-Bus or systemd instance, a container engine, or `ssh-agent`. The swap was reproduced once on the guest kernel, with a minimal notifier, a forced ordering, and a test socket. It was not attempted against `NonoRuntime`.
+
+The filter decides on system call arguments only, so there is nothing to race on:
+
+| Call | Result | Reason |
+| :--- | :--- | :--- |
+| `socket(AF_UNIX)` | `EACCES` | Can be pointed at a host path. |
+| `socketpair(AF_UNIX)`, stream or seqpacket | Allowed | Used by Node, Python, and others. The ends stay connected: `connect()` returns `EISCONN`, and an address given to `sendto()` is not used. |
+| `socketpair(AF_UNIX)`, datagram or raw | `EACCES` | Either end accepts a new destination, so it can reach a host datagram socket. |
+
+It also refuses system calls made through another ABI, such as i386 or x32. Unit tests check the filter and the pair behavior against the running kernel; they passed on `5.10` (AArch64) and in CI (x86-64). The full suite has run on x86-64 only.
+
+In CI, `id`, `ls -l`, and Python and Node starting a child process work inside the sandbox. The first two try the `nscd` socket before reading files. Programs that need a datagram pair or their own `AF_UNIX` socket fail, even if both ends are in the sandbox; listening on one was already refused. The filter does not cover a socket passed in as stdin, stdout, or stderr.
 
 ### 5.2 Teardown: `cgroup.kill`
 
@@ -175,7 +185,7 @@ Measured once as root on the guest kernel; creating the namespace and listener t
 | Outer abstract `AF_UNIX` socket | `ECONNREFUSED` |
 | Outer pathname `AF_UNIX` socket | **Connected** |
 
-With no route there is no address to race on, which closes the destination-check gap in 5.1. Pathname sockets follow the filesystem, not the network namespace. The adapter therefore also needs a mount namespace without the host's `/run`, or a static seccomp rule that refuses `socket(AF_UNIX)`. The current notifier is not enough, because of the race in 5.1. Unprivileged use needs a user namespace, which some distributions restrict; the adapter must detect that and fail closed.
+With no route there is no address to race on, which closes the destination-check gap in 5.1. Pathname sockets follow the filesystem, not the network namespace. The adapter therefore also needs a mount namespace without the host's `/run`, or the static `AF_UNIX` filter described in 5.1, which `NonoRuntime` already installs. The notifier alone is not enough, because of the race. Unprivileged use needs a user namespace, which some distributions restrict; the adapter must detect that and fail closed.
 
 **Shared namespace (sidecar).** Where the broker and agent share a network namespace, as in a pod, filter by owner. The setup step holds `CAP_NET_ADMIN`; the agent runs without capabilities, with `no_new_privs`, under a different UID than the broker.
 
@@ -206,7 +216,7 @@ The port-53 rule and the two sets are needed only if a policy allows a destinati
 | Property | `nono` macOS | `microsandbox` macOS | `nono` Linux | Linux, as specified |
 | :--- | :--- | :--- | :--- | :--- |
 | Direct egress blocked | Yes | Yes | Yes, except for the race in 5.1 | Yes, no route |
-| DNS blocked | Yes | Yes | Yes, except for the race in 5.1 | Yes, with host sockets hidden |
+| DNS blocked | Yes | Yes | Yes, except for the race in 5.1 | Yes, with `AF_UNIX` refused or host sockets hidden |
 | `setsid()` descendant ends on `kill()` | No | Yes | No | Yes (`cgroup.kill`) |
 | Tree ends if Bulkhead is killed | No | Yes | Not measured | PID namespace; not measured |
 | Runs host binaries | Yes | No | Yes | Yes |
@@ -236,7 +246,7 @@ The issue refers to a shared `redteam/` suite. That directory does not exist yet
 
 ## 7. Follow-Up
 
-1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace, hidden host sockets. Until then, consider refusing `socket(AF_UNIX)` in `NonoRuntime` on Linux, which closes the `AF_UNIX` half of the race.
+1. Implement the Linux adapter in Section 5: cgroup leaf, PID namespace, loopback-only network namespace, and either hidden host sockets or the existing `AF_UNIX` filter. Until the network namespace exists, the external-host half of the race in 5.1 stays open.
 2. At the next start, remove what a killed Bulkhead leaves behind: session directories and `msb` records. `msb`'s per-sandbox lock files also accumulate in normal use.
 3. Support a non-root guest user for agents that refuse to run as root.
 4. Have the broker accept `host.microsandbox.internal:<port>` when it validates `Host`.
