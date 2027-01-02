@@ -186,18 +186,13 @@ impl Shared {
         let group = ignore_gone(kill_process_group(self.pid, Signal::KILL));
         // The leader can move itself into a child's group, so target it too.
         let leader = ignore_gone(kill_process(self.pid, Signal::KILL));
-        // macOS answers `EPERM` for a group of zombies. If the leader is one,
-        // the reaper is about to take over and will report any survivors.
-        let exited = matches!(
-            waitid(
-                WaitId::Pid(self.pid),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
-            ),
-            Ok(Some(_))
-        );
         drop(leader_exited);
 
-        if exited || cgroup.is_ok() && group.is_ok() && leader.is_ok() {
+        // macOS answers `EPERM` for a group whose members are all exiting or
+        // zombies. Members that really cannot be signalled outlive the leader,
+        // and the reaper reports them as survivors.
+        let group_ok = matches!(group, Ok(()) | Err(Errno::PERM));
+        if cgroup.is_ok() && group_ok && leader.is_ok() {
             return Ok(());
         }
         Err(RuntimeError::TerminationFailed(format!(
@@ -507,6 +502,21 @@ mod tests {
         assert_eq!(child.wait().await.unwrap(), first);
         assert_eq!(first.exit_code, Some(0));
         assert!(*child.shared.lock());
+    }
+
+    /// macOS refuses to signal a group that is already on its way out. That is
+    /// not a failed kill.
+    #[tokio::test]
+    async fn repeated_kills_succeed_while_the_tree_is_exiting() {
+        for _ in 0..50 {
+            let mut command = ChildCommand::new("/bin/sleep");
+            command.command_mut().arg("300");
+            let child = command.spawn().unwrap();
+            while child.exit_rx.borrow().is_none() {
+                child.kill().await.unwrap();
+            }
+            assert_eq!(child.wait().await.unwrap().signal, Some(9));
+        }
     }
 
     /// Once the leader is reaped its ID can belong to a stranger.
