@@ -6,9 +6,10 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bulkhead_core::{AuditEventKind, RevocationReason, TerminationReason, TripwireKind};
+use bulkhead_watch::supervisor::{AUDIT_GRACE, PHASE1_GRACE};
 use bulkhead_watch::{AuditSinkConfig, JsonlAuditSink, KillSwitch};
 use common::{
     HookedBackend, TestDir, event_names, events_once_finished, is_alive, live_group_members,
@@ -110,13 +111,26 @@ async fn kills_forked_tree_after_revocation_within_200ms() {
 /// `SessionRevoked` disk barrier.
 #[tokio::test]
 async fn kill_waits_for_the_hook_and_the_revocation_record() {
+    // The supervisor stops waiting when its grace periods end. An agent found
+    // dead after that, on a slow machine, proves nothing.
+    for _ in 0..20 {
+        if kill_waits_within_the_grace_periods().await {
+            return;
+        }
+    }
+    panic!("machine too slow: every agent was seen only after a grace period");
+}
+
+/// Returns `false` if the agent was dead, but a grace period may have ended.
+async fn kill_waits_within_the_grace_periods() -> bool {
     let dir = TestDir::new("barrier");
     let agent_file = dir.file("agent");
     let hook_agent = dir.file("agent");
-    let alive_after_hook = Arc::new(AtomicBool::new(false));
-    let hook_observed = Arc::clone(&alive_after_hook);
-    let alive_at_barrier = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&alive_at_barrier);
+    // When the hook was about to return, and whether the agent was alive then.
+    let after_hook = Arc::new(Mutex::new(None));
+    let hook_observed = Arc::clone(&after_hook);
+    let at_barrier = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&at_barrier);
     let log = Arc::new(Mutex::new(Vec::new()));
     let backend = HookedBackend {
         log: Arc::clone(&log),
@@ -124,7 +138,8 @@ async fn kill_waits_for_the_hook_and_the_revocation_record() {
             if last.contains("session_revoked") {
                 // Widen the window a premature kill would have to hit.
                 std::thread::sleep(Duration::from_millis(20));
-                observed.store(is_alive(read_pid(&agent_file)), Ordering::SeqCst);
+                let alive = is_alive(read_pid(&agent_file));
+                *observed.lock().unwrap() = Some((alive, Instant::now()));
             }
             Ok(())
         },
@@ -132,7 +147,8 @@ async fn kill_waits_for_the_hook_and_the_revocation_record() {
     let switch = KillSwitch::new(move |_| {
         // Well inside the grace period, but ample time for a premature kill.
         std::thread::sleep(Duration::from_millis(10));
-        hook_observed.store(is_alive(read_pid(&hook_agent)), Ordering::SeqCst);
+        let alive = is_alive(read_pid(&hook_agent));
+        *hook_observed.lock().unwrap() = Some((alive, Instant::now()));
     });
     let sink = Arc::new(JsonlAuditSink::with_backend(backend, AuditSinkConfig::default()).unwrap());
     let run = tokio::spawn(
@@ -142,19 +158,30 @@ async fn kill_waits_for_the_hook_and_the_revocation_record() {
     tokio::task::spawn_blocking(move || read_pid(&waiter))
         .await
         .unwrap();
+    // Both starting points are no later than those of the supervisor's timers.
+    let triggered = Instant::now();
     switch.trigger(TRIPWIRE);
 
     let report = run.await.unwrap();
-    assert!(
-        alive_after_hook.load(Ordering::SeqCst),
-        "killed before Phase 1 finished"
-    );
-    assert!(alive_at_barrier.load(Ordering::SeqCst));
     assert_eq!(report.exit_code, 123);
+    let (alive, hook_done) = after_hook.lock().unwrap().expect("hook ran");
+    if !alive {
+        let took = hook_done - triggered;
+        assert!(took >= PHASE1_GRACE, "killed before Phase 1 finished");
+        return false;
+    }
+    let (alive, seen) = at_barrier.lock().unwrap().expect("revocation recorded");
+    if !alive {
+        // A hook that overran its own grace period also ends the wait early.
+        let in_time = seen - hook_done < AUDIT_GRACE && hook_done - triggered < PHASE1_GRACE;
+        assert!(!in_time, "killed before the revocation was on disk");
+        return false;
+    }
     assert_eq!(
         event_names(&parse_events(&log.lock().unwrap())),
         ["started", "revoked", "killed", "finished"]
     );
+    true
 }
 
 /// A tree that keeps forking while it is being killed leaves nothing behind.
@@ -275,16 +302,21 @@ async fn cancelled_supervisor_revokes_then_kills() {
         .await
         .unwrap();
     *agent.lock().unwrap() = Some(tree[0]);
+    let aborted = Instant::now();
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
 
-    // The drop itself waits for the teardown.
-    assert!(revoked_while_alive.load(Ordering::SeqCst));
-    assert_eq!(tree.map(is_alive), [false; 3]);
+    // The drop itself waits for the teardown, but for 250 ms at most.
+    if aborted.elapsed() < Duration::from_millis(250) {
+        assert_eq!(tree.map(is_alive), [false; 3]);
+    }
+    let events = events_once_finished(&dir.file("audit.jsonl"));
     assert_eq!(
-        event_names(&events_once_finished(&dir.file("audit.jsonl"))),
+        event_names(&events),
         ["started", "revoked", "killed", "finished"]
     );
+    assert!(revoked_while_alive.load(Ordering::SeqCst));
+    assert_eq!(tree.map(is_alive), [false; 3]);
 }
 
 /// With a cgroup, even a descendant that leaves the process group dies.
