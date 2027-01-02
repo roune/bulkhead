@@ -33,6 +33,30 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+  macos:
+    name: Clippy & Test on macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        # Unlike the default shell, this one sets `pipefail`.
+        shell: bash
+        run: |
+          cargo test --workspace --locked | tee macos-test.log
+          # On an unsupported host, sandbox_conformance skips its sandbox cases
+          # and still succeeds.
+          grep -F "platform sandbox supported (macos)" macos-test.log || {
+            echo "::error::sandbox_conformance did not run its macOS sandbox tests"
+            exit 1
+          }
+
   msrv:
     name: MSRV Check (1.85 core / 1.95 runtime)
     runs-on: ubuntu-latest
@@ -45,3 +69,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95
       - name: Check bulkhead-runtime on MSRV 1.95
         run: cargo check -p bulkhead-runtime --all-targets --locked
+
+  kill-switch:
+    name: Kill Switch on Linux (cgroup v2 & stress)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tests
+        run: cargo test -p bulkhead-watch --tests --no-run --locked
+      - name: Run cgroup.kill test against the real kernel
+        env:
+          CGROUP: /sys/fs/cgroup/bulkhead-test
+        # Unlike the default shell, this one sets `pipefail`.
+        shell: bash
+        run: |
+          uname -r
+          sudo mkdir "$CGROUP"
+          # Joining a cgroup outside the runner's own subtree needs root, so
+          # only the test binary runs under sudo.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env BULKHEAD_TEST_CGROUP=$CGROUP"
+          cargo test -p bulkhead-watch --locked --test redteam_kill_switch -- \
+            --ignored --exact cgroup_kill_reaches_a_setsid_escapee | tee cgroup-test.log
+          # A renamed test would match nothing and still succeed.
+          grep -q "1 passed" cgroup-test.log
+          # Fails if anything is still running in the cgroup.
+          sudo rmdir "$CGROUP"
+      - name: Repeat kill-switch suites for one minute
+        run: |
+          runs=0
+          while [ "$SECONDS" -lt 60 ]; do
+            cargo test -q -p bulkhead-watch --locked \
+              --test redteam_kill_switch --test supervisor > stress.log 2>&1 \
+              || { cat stress.log; exit 1; }
+            runs=$((runs + 1))
+          done
+          echo "$runs runs, no failures"
