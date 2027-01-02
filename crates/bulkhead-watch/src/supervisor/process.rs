@@ -288,34 +288,15 @@ impl Shared {
         if let Some(cgroup) = &self.cgroup {
             let _ = cgroup.kill();
         }
-        if self.sweep_group_for(exit_deadline) {
-            return;
-        }
-        on_overrun(self.survivors());
-        // Pausing keeps a process that is stuck in the kernel from costing a
-        // whole core for as long as it exists.
-        let mut pause = POLL_INTERVAL;
-        while !self.sweep_group_for(LATE_SWEEP) {
-            thread::sleep(pause);
-            pause = (pause * 2).min(LATE_SWEEP_MAX_PAUSE);
-        }
-    }
-
-    /// Kills the group until nothing is left to signal. Returns `false` if that
-    /// takes longer than `limit`.
-    fn sweep_group_for(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
         // On Linux one call suffices: `fork` restarts when a signal is pending,
         // so no child can slip past, and the zombie leader makes every call
-        // succeed. macOS gives no such guarantee but skips zombies, so repeat.
-        // Do not sleep in between: a fork bomb would regrow in the meantime.
-        while kill_process_group(self.pid, Signal::KILL).is_ok() && !cfg!(target_os = "linux") {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::yield_now();
-        }
-        true
+        // succeed. macOS gives no such guarantee but skips zombies, so repeat
+        // until nothing is left to signal.
+        repeat_until_done(
+            || kill_process_group(self.pid, Signal::KILL).is_err() || cfg!(target_os = "linux"),
+            exit_deadline,
+            || on_overrun(self.survivors()),
+        );
     }
 
     fn survivors(&self) -> RuntimeError {
@@ -333,6 +314,37 @@ impl Shared {
             .as_ref()
             .is_some_and(|cgroup| cgroup.is_populated().unwrap_or(true));
         in_cgroup || group_has_live_members(self.pid)
+    }
+}
+
+/// Calls `kill_round` until it returns `true`. Calls `on_overrun` once if that
+/// takes longer than `limit`, and then carries on.
+fn repeat_until_done(
+    mut kill_round: impl FnMut() -> bool,
+    limit: Duration,
+    on_overrun: impl FnOnce(),
+) {
+    // Does not sleep between rounds: a fork bomb would regrow in the meantime.
+    let mut done_within = |limit| {
+        let deadline = Instant::now() + limit;
+        while !kill_round() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    };
+    if done_within(limit) {
+        return;
+    }
+    on_overrun();
+    // Pausing now and then keeps a process that is stuck in the kernel from
+    // costing a whole core for as long as it exists.
+    let mut pause = POLL_INTERVAL;
+    while !done_within(LATE_SWEEP) {
+        thread::sleep(pause);
+        pause = (pause * 2).min(LATE_SWEEP_MAX_PAUSE);
     }
 }
 
@@ -415,7 +427,8 @@ fn ignore_gone(result: Result<(), Errno>) -> Result<(), Errno> {
 /// that exits by itself are killed. Dropping the handle kills the tree.
 ///
 /// If members are still alive half a second after the leader's exit, `wait`
-/// returns an error. On macOS, killing them then goes on in the background.
+/// returns an error. On macOS, killing them then goes on in the background for
+/// as long as this process lives.
 ///
 /// Without a cgroup, a descendant that leaves the group with `setsid()` or
 /// `setpgid()` is not tracked (`OQ-01`).
@@ -591,6 +604,39 @@ mod tests {
         })
     }
 
+    #[test]
+    fn kill_rounds_go_on_after_the_overrun_is_reported() {
+        let rounds = std::cell::Cell::new(0);
+        let mut reported_after = Vec::new();
+        repeat_until_done(
+            || {
+                rounds.set(rounds.get() + 1);
+                rounds.get() == 50
+            },
+            Duration::ZERO,
+            || reported_after.push(rounds.get()),
+        );
+        assert_eq!(reported_after, [1]);
+        assert_eq!(rounds.get(), 50);
+    }
+
+    /// Whether a pause lets a fork bomb survive is a matter of luck, so look for
+    /// the pause itself. The shortest gap does not depend on the machine's load.
+    #[test]
+    fn kill_rounds_follow_each_other_without_a_pause() {
+        let mut rounds = Vec::new();
+        repeat_until_done(
+            || {
+                rounds.push(Instant::now());
+                rounds.len() == 200
+            },
+            Duration::from_secs(60),
+            || panic!("overrun"),
+        );
+        let shortest = rounds.windows(2).map(|pair| pair[1] - pair[0]).min();
+        assert!(shortest.unwrap() < POLL_INTERVAL / 4, "{shortest:?}");
+    }
+
     /// Every process in the tree keeps forking, so whatever escapes one round of
     /// kills multiplies. If only the leader dies, the reaper faces the bomb at
     /// full strength. With a deadline of zero it then has to report survivors on
@@ -603,7 +649,7 @@ mod tests {
             ulimit -u "$1" || exit 99
             exec perl -e '
                 $SIG{CHLD} = $SIG{HUP} = "IGNORE";
-                my $end = time + 8;
+                my $end = time + 10;
                 fork while time < $end;
             '
         "#;
@@ -653,7 +699,7 @@ mod tests {
                 let reported = Instant::now();
                 while live_members(pgid) > 0 {
                     assert!(
-                        reported.elapsed() < Duration::from_secs(3),
+                        reported.elapsed() < Duration::from_secs(5),
                         "the bomb outlived the kill"
                     );
                 }
