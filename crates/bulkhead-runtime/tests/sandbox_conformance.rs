@@ -1027,8 +1027,10 @@ async fn report_landlock_fastopen() -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("Fast Open probe failed: {output:?}"));
     }
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     println!(
-        "Landlock port rule without the notifier, sendto(MSG_FASTOPEN): {}",
+        "Landlock port rule without the notifier, sendto(MSG_FASTOPEN) on kernel {}: {}",
+        kernel.trim(),
         String::from_utf8_lossy(&output.stdout).trim()
     );
     Ok(())
