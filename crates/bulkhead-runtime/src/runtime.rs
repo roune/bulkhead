@@ -5,20 +5,19 @@ use std::fmt;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bulkhead_core::{BoxFuture, Runtime, RuntimeError, RuntimeSpec, SandboxExit, SandboxHandle};
-use nix::sys::signal::{Signal, kill, killpg};
-use nix::unistd::{Pid, Uid};
-use tokio::process::Command;
+use nix::unistd::Uid;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::env::{build_scrubbed_env, validate_env_maps};
 use crate::fd::{clear_cloexec_async_signal_safe, create_cloexec_pipe};
 use crate::launcher::{LauncherConfig, build_reexec_args, check_platform_support};
+use crate::process::RootProcess;
 use crate::profile::{PathValidationContext, validate_and_plan_profile, validate_program_name};
 use crate::pty::{PtyProxy, allocate_pty};
 #[cfg(target_os = "linux")]
@@ -246,7 +245,7 @@ impl NonoRuntime {
 
         let config_bytes = launcher_cfg.to_json_bytes()?;
 
-        // 6. Prepare tokio::process::Command with scrubbed environment.
+        // 6. Prepare the launcher command with scrubbed environment.
         let mut cmd = Command::new(&launcher_exe);
         cmd.args(build_reexec_args(config_read_raw));
         cmd.env_clear();
@@ -297,12 +296,7 @@ impl NonoRuntime {
         attach_inherited_fds_pre_exec(&mut cmd, [config_read_raw]);
 
         // 7. Spawn the single-threaded re-exec launcher.
-        let mut child = cmd.spawn().map_err(|e| {
-            RuntimeError::LaunchFailed(format!(
-                "failed to spawn re-exec launcher '{}': {e}",
-                launcher_exe.display()
-            ))
-        })?;
+        let root = RootProcess::spawn(&mut cmd)?;
 
         // Parent closes its copies of child-side pipe ends immediately.
         drop(config_read_fd);
@@ -311,13 +305,6 @@ impl NonoRuntime {
             drop(handoff_w);
             drop(ack_r);
         }
-
-        let Some(pid) = child.id() else {
-            let _ = child.wait().await;
-            return Err(RuntimeError::LaunchFailed(
-                "spawned launcher exited before PID was recorded".to_owned(),
-            ));
-        };
 
         // Feed the serialized LauncherConfig over the pipe asynchronously so
         // large configs never block on OS pipe buffer limits.
@@ -333,10 +320,12 @@ impl NonoRuntime {
         //    active before the target executable runs.
         #[cfg(target_os = "linux")]
         let seccomp_mediator =
-            match complete_linux_seccomp_handoff(pid, handoff_r, ack_w, spec.proxy_port).await {
+            match complete_linux_seccomp_handoff(root.pid(), handoff_r, ack_w, spec.proxy_port)
+                .await
+            {
                 Ok(mediator) => Some(mediator),
                 Err(err) => {
-                    kill_and_reap_child(pid, &mut child).await;
+                    kill_and_reap(&root).await;
                     return Err(err);
                 }
             };
@@ -351,7 +340,7 @@ impl NonoRuntime {
                     if let Some(mut m) = seccomp_mediator {
                         let _ = tokio::task::spawn_blocking(move || m.shutdown()).await;
                     }
-                    kill_and_reap_child(pid, &mut child).await;
+                    kill_and_reap(&root).await;
                     return Err(err);
                 }
             },
@@ -362,8 +351,7 @@ impl NonoRuntime {
         // persists until the child has been reaped.
         let reaper_session_guard = session_guard.disarm_and_clone();
         let handle = spawn_child_actor(
-            pid,
-            child,
+            root,
             pty_proxy,
             #[cfg(target_os = "linux")]
             seccomp_mediator,
@@ -449,9 +437,9 @@ async fn complete_linux_seccomp_handoff(
     Ok(mediator)
 }
 
-async fn kill_and_reap_child(pid: u32, child: &mut tokio::process::Child) {
-    let _ = kill_process_tree(pid);
-    let _ = child.wait().await;
+async fn kill_and_reap(root: &RootProcess) {
+    let _ = root.kill();
+    let _ = root.wait().await;
 }
 
 #[allow(unsafe_code)]
@@ -472,9 +460,14 @@ fn attach_inherited_fds_pre_exec<const N: usize>(cmd: &mut Command, fds: [RawFd;
 
 /// Handle to a running `nono`-sandboxed process tree.
 ///
-/// Backed by a dedicated single-owner Tokio reaper task so concurrent `kill()`
-/// and `wait()` calls never deadlock, `wait()` is idempotent, and `kill()` can
+/// Backed by a dedicated single-owner Tokio task so concurrent `kill()` and
+/// `wait()` calls never deadlock, `wait()` is idempotent, and `kill()` can
 /// never signal a recycled PID after reaping.
+///
+/// `wait()` resolves only once no live member of the sandbox's process group
+/// remains, whether the root was killed or exited by itself, and fails if a
+/// member survives `SIGKILL`. Descendants that leave the group with `setsid()`
+/// or `setpgid()` are not tracked (`OQ-01`).
 pub struct NonoSandboxHandle {
     pid: u32,
     kill_tx: mpsc::Sender<oneshot::Sender<Result<(), RuntimeError>>>,
@@ -529,12 +522,12 @@ impl SandboxHandle for NonoSandboxHandle {
 }
 
 fn spawn_child_actor(
-    pid: u32,
-    mut child: tokio::process::Child,
+    root: RootProcess,
     mut pty_proxy: Option<PtyProxy>,
     #[cfg(target_os = "linux")] mut seccomp_mediator: Option<SeccompProxyMediator>,
     _session_guard: SessionDirGuard,
 ) -> NonoSandboxHandle {
+    let pid = root.pid();
     let (kill_tx, mut kill_rx) = mpsc::channel::<oneshot::Sender<Result<(), RuntimeError>>>(8);
     let (exit_tx, exit_rx) = watch::channel::<Option<Result<SandboxExit, RuntimeError>>>(None);
 
@@ -546,39 +539,15 @@ fn spawn_child_actor(
                 biased;
 
                 Some(reply) = kill_rx.recv() => {
-                    // Check once whether the child already exited before
-                    // signaling to guarantee zero PID-reuse race.
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            let _ = reply.send(Ok(()));
-                            break Ok(exit_status_to_sandbox_exit(status));
-                        }
-                        Ok(None) => {
-                            let res = kill_process_tree(pid);
-                            if let Some(mut pty) = pty_proxy.take() {
-                                let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
-                            }
-                            let _ = reply.send(res);
-                            // Continue loop so `child.wait()` reaps the child.
-                        }
-                        Err(err) => {
-                            let runtime_err = RuntimeError::WaitFailed(format!(
-                                "failed checking child {pid} exit state before kill: {err}"
-                            ));
-                            let _ = reply.send(Err(runtime_err.clone()));
-                            break Err(runtime_err);
-                        }
+                    let res = root.kill();
+                    if let Some(mut pty) = pty_proxy.take() {
+                        let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
                     }
+                    let _ = reply.send(res);
+                    // Continue the loop so the root is reaped.
                 }
 
-                wait_res = child.wait() => {
-                    break match wait_res {
-                        Ok(status) => Ok(exit_status_to_sandbox_exit(status)),
-                        Err(err) => Err(RuntimeError::WaitFailed(format!(
-                            "waiting for sandbox pid {pid} failed: {err}"
-                        ))),
-                    };
-                }
+                exit = root.wait() => break exit,
             }
         };
 
@@ -603,47 +572,6 @@ fn spawn_child_actor(
         kill_tx,
         exit_rx,
     }
-}
-
-fn exit_status_to_sandbox_exit(status: ExitStatus) -> SandboxExit {
-    SandboxExit {
-        exit_code: status.code(),
-        signal: status.signal(),
-    }
-}
-
-/// Executes Phase 2 hard termination (`SIGKILL`) on the sandbox process group
-/// (`-pgid`) and root PID.
-///
-/// Signaling both the process group and the direct PID covers both headless
-/// children (whose `pgid == pid` via `process_group(0)`) and interactive
-/// children during the brief startup window before `setsid()` completes.
-/// Both operations must succeed or observe `ESRCH` (already exited) so genuine
-/// `EPERM` failures are never swallowed.
-fn kill_process_tree(pid: u32) -> Result<(), RuntimeError> {
-    let raw_pid = i32::try_from(pid).map_err(|_| {
-        RuntimeError::TerminationFailed(format!("pid {pid} exceeds POSIX pid_t range"))
-    })?;
-    if raw_pid <= 0 {
-        return Err(RuntimeError::TerminationFailed(format!(
-            "refusing to signal non-positive pid {raw_pid}"
-        )));
-    }
-    let nix_pid = Pid::from_raw(raw_pid);
-
-    let pg_res = killpg(nix_pid, Signal::SIGKILL);
-    let proc_res = kill(nix_pid, Signal::SIGKILL);
-
-    let pg_ok = matches!(pg_res, Ok(()) | Err(nix::errno::Errno::ESRCH));
-    let proc_ok = matches!(proc_res, Ok(()) | Err(nix::errno::Errno::ESRCH));
-
-    if pg_ok && proc_ok {
-        return Ok(());
-    }
-
-    Err(RuntimeError::TerminationFailed(format!(
-        "SIGKILL failed for pid {pid} (killpg={pg_res:?}, kill={proc_res:?})"
-    )))
 }
 
 fn ensure_private_dir_owned_by_self(dir: &Path) -> Result<(), RuntimeError> {
@@ -801,12 +729,6 @@ mod tests {
 
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
         ensure_private_dir_owned_by_self(&bad).unwrap();
-    }
-
-    #[test]
-    fn kill_process_tree_rejects_zero_pid() {
-        let err = kill_process_tree(0).unwrap_err();
-        assert!(matches!(err, RuntimeError::TerminationFailed(_)));
     }
 
     #[tokio::test]

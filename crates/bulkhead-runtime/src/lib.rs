@@ -31,6 +31,7 @@
 pub mod env;
 pub mod fd;
 pub mod launcher;
+mod process;
 pub mod profile;
 pub mod pty;
 pub mod runtime;

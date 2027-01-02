@@ -19,7 +19,9 @@ serde_json.workspace = true
 zeroize.workspace = true
 libc = "0.2"
 nix = { version = "0.31", features = ["fs", "poll", "process", "signal", "term", "user"] }
-tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
+# Safe `waitid(WNOWAIT)`, which `nix` does not expose on macOS.
+rustix = { version = "1.1", features = ["process"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]

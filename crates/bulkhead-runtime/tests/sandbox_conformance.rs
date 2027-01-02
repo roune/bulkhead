@@ -19,12 +19,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use bulkhead_core::{RunId, Runtime, RuntimeError, RuntimeSpec, SecretValue, SessionId};
+use bulkhead_core::{
+    RunId, Runtime, RuntimeError, RuntimeSpec, SandboxHandle, SecretValue, SessionId,
+};
 use bulkhead_runtime::{
     HeadlessStdio, NonoRuntime, NonoRuntimeConfig, check_platform_support, sweep_fds_from,
     try_run_reexec_entrypoint,
 };
-use nix::sys::signal::kill;
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -470,6 +473,10 @@ async fn run_all_conformance_tests() -> Result<(), String> {
             test_full_nono_sandbox_conformance().await?;
             test_phase2_kill_terminates_sandboxed_process_group().await?;
             test_interactive_pty_lifecycle_and_dev_tty().await?;
+            for interactive in [false, true] {
+                test_root_exit_kills_background_processes(interactive).await?;
+                test_kill_while_forking_leaves_no_survivors(interactive).await?;
+            }
         }
         Err(RuntimeError::Unsupported(reason)) => {
             println!(
@@ -812,6 +819,137 @@ async fn test_interactive_pty_lifecycle_and_dev_tty() -> Result<(), String> {
         fs::read_to_string(&marker).map_err(|e| format!("interactive PTY marker missing: {e}"))?;
     if content != "tty-verified" {
         return Err(format!("unexpected interactive PTY marker: {content:?}"));
+    }
+    Ok(())
+}
+
+/// Launches `/bin/sh -c script` sandboxed, with `tmp/workspace` as `$1`.
+async fn spawn_shell(
+    tmp: &TempDir,
+    script: &str,
+    interactive: bool,
+) -> Result<Box<dyn SandboxHandle>, String> {
+    let ws = tmp.path().join("workspace");
+    let audit = tmp.path().join("audit");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
+
+    let sid = SessionId::parse("0badcafe").map_err(|e| e.to_string())?;
+    let run = RunId::new("20261230T070004Z", &sid).map_err(|e| e.to_string())?;
+    let spec = RuntimeSpec {
+        session_id: sid,
+        run_id: run,
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            script.to_owned(),
+            "sh".to_owned(),
+            ws.to_string_lossy().into_owned(),
+        ],
+        workspace_dir: ws,
+        extra_reads: Vec::new(),
+        extra_writes: Vec::new(),
+        audit_state_dir: audit,
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        proxy_port: 18083,
+        interactive,
+        activity_observer: None,
+    };
+    let rt = NonoRuntime::with_config(NonoRuntimeConfig {
+        launcher_exe: Some(std::env::current_exe().map_err(|e| e.to_string())?),
+        headless_stdio: HeadlessStdio::Null,
+        ..NonoRuntimeConfig::default()
+    });
+    rt.spawn(spec)
+        .await
+        .map_err(|e| format!("spawn shell (interactive={interactive}) failed: {e}"))
+}
+
+/// Fails, after cleaning up, if the process group of a finished sandbox still
+/// has members. Zombies get a moment to be reaped by init.
+async fn expect_group_gone(root: u32, context: &str) -> Result<(), String> {
+    let pgid = Pid::from_raw(i32::try_from(root).map_err(|e| e.to_string())?);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while killpg(pgid, None) != Err(Errno::ESRCH) {
+        if Instant::now() >= deadline {
+            let _ = killpg(pgid, Signal::SIGKILL);
+            return Err(format!("{context}: process group {pgid} has survivors"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// A root that exits by itself must not leave background processes running.
+async fn test_root_exit_kills_background_processes(interactive: bool) -> Result<(), String> {
+    let context = format!("root exit (interactive={interactive})");
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    // Ignoring SIGHUP keeps the background process alive when an interactive
+    // session leader exits, as `nohup` would.
+    let script = r#"trap '' HUP; sleep 300 & echo $! > "$1/bg.pid"; exit 7"#;
+    let handle = spawn_shell(&tmp, script, interactive).await?;
+    let root = handle.pid().ok_or("missing root pid")?;
+
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(handle.wait(), handle.wait())
+    })
+    .await
+    .map_err(|_| format!("{context}: wait timed out"))?;
+    expect_group_gone(root, &context).await?;
+
+    let exit = first.map_err(|e| format!("{context}: wait failed: {e}"))?;
+    if exit.exit_code != Some(7) || second != Ok(exit) {
+        return Err(format!("{context}: unexpected exit {exit:?} / {second:?}"));
+    }
+    // The script got far enough to start the background process.
+    fs::read_to_string(tmp.path().join("workspace/bg.pid"))
+        .map_err(|e| format!("{context}: background pid missing: {e}"))?;
+    handle
+        .kill()
+        .await
+        .map_err(|e| format!("{context}: kill after exit failed: {e}"))
+}
+
+/// On macOS a child being forked during `killpg` joins the group without
+/// receiving the signal, so a single `killpg` is not enough.
+async fn test_kill_while_forking_leaves_no_survivors(interactive: bool) -> Result<(), String> {
+    const ROUNDS: u64 = 12;
+    // Several loops fork at once, which makes hitting the window likely.
+    let script = r#"
+        fork() { i=0; while [ $i -lt 100 ]; do sleep 15 & i=$((i+1)); done; wait; }
+        fork & fork & fork & : > "$1/forking"; fork"#;
+    for round in 0..ROUNDS {
+        let context = format!("kill while forking (interactive={interactive}, round={round})");
+        let tmp = TempDir::new().map_err(|e| e.to_string())?;
+        let handle = spawn_shell(&tmp, script, interactive).await?;
+        let root = handle.pid().ok_or("missing root pid")?;
+
+        let forking = tmp.path().join("workspace/forking");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !forking.exists() {
+            if Instant::now() >= deadline {
+                let _ = handle.kill().await;
+                return Err(format!("{context}: script did not start"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5 * round)).await;
+
+        let (exit, first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(handle.wait(), handle.kill(), handle.kill())
+        })
+        .await
+        .map_err(|_| format!("{context}: kill and wait timed out"))?;
+        expect_group_gone(root, &context).await?;
+
+        first
+            .and(second)
+            .map_err(|e| format!("{context}: kill failed: {e}"))?;
+        let exit = exit.map_err(|e| format!("{context}: wait failed: {e}"))?;
+        if exit.signal != Some(libc::SIGKILL) {
+            return Err(format!("{context}: expected SIGKILL, got {exit:?}"));
+        }
     }
     Ok(())
 }
