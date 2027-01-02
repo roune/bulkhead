@@ -35,6 +35,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Bound on waiting for a killed tree to disappear before reporting survivors.
 const TREE_EXIT_DEADLINE: Duration = Duration::from_millis(500);
 
+/// Length of each round of kills once survivors have been reported.
+const LATE_SWEEP: Duration = Duration::from_millis(100);
+
+/// Longest pause between those rounds.
+const LATE_SWEEP_MAX_PAUSE: Duration = Duration::from_secs(1);
+
 /// Joins the cgroup before `exec`, so the program cannot fork outside it.
 /// Doing this from the parent would leave a window after `spawn`, and doing it
 /// in `pre_exec` needs `unsafe`. `126` maps to `RuntimeError`.
@@ -107,7 +113,11 @@ impl ChildCommand {
     }
 
     /// Spawns the command and its reaper thread.
-    pub fn spawn(mut self) -> Result<SupervisedChild, LaunchError> {
+    pub fn spawn(self) -> Result<SupervisedChild, LaunchError> {
+        self.spawn_with(TREE_EXIT_DEADLINE)
+    }
+
+    fn spawn_with(mut self, exit_deadline: Duration) -> Result<SupervisedChild, LaunchError> {
         if let Some(cgroup) = &self.cgroup {
             cgroup.require_empty()?;
         }
@@ -118,9 +128,21 @@ impl ChildCommand {
         thread::Builder::new()
             .name("bulkhead-reaper".to_owned())
             .spawn(move || {
-                if let Ok((child, shared)) = child_rx.recv() {
-                    exit_tx.send_replace(Some(shared.reap(child)));
-                }
+                let Ok((child, shared)) = child_rx.recv() else {
+                    return;
+                };
+                // Only the first outcome counts, so that `wait` is repeatable.
+                let publish = |exit| {
+                    exit_tx.send_if_modified(|slot| {
+                        let first = slot.is_none();
+                        if first {
+                            *slot = Some(exit);
+                        }
+                        first
+                    });
+                };
+                let exit = shared.reap(child, exit_deadline, |err| publish(Err(err)));
+                publish(exit);
             })
             .map_err(|err| {
                 RuntimeError::LaunchFailed(format!("cannot start reaper thread: {err}"))
@@ -204,8 +226,14 @@ impl Shared {
     /// Waits for the leader, kills what it left behind, then reaps it.
     ///
     /// Returns only once no live member of the tree remains, or reports the
-    /// survivors as an error.
-    fn reap(&self, mut child: Child) -> Result<SandboxExit, RuntimeError> {
+    /// survivors as an error. If killing them takes longer than
+    /// `exit_deadline`, it calls `on_overrun` and carries on.
+    fn reap(
+        &self,
+        mut child: Child,
+        exit_deadline: Duration,
+        on_overrun: impl FnOnce(RuntimeError),
+    ) -> Result<SandboxExit, RuntimeError> {
         loop {
             match waitid(
                 WaitId::Pid(self.pid),
@@ -232,18 +260,15 @@ impl Shared {
         }
         *self.lock() = true;
 
-        self.sweep();
+        self.sweep(exit_deadline, on_overrun);
         let status = child
             .wait()
             .map_err(|err| RuntimeError::WaitFailed(format!("reaping pid {}: {err}", self.pid)))?;
 
-        let deadline = Instant::now() + TREE_EXIT_DEADLINE;
+        let deadline = Instant::now() + exit_deadline;
         while self.has_live_members() {
             if Instant::now() >= deadline {
-                return Err(RuntimeError::TerminationFailed(format!(
-                    "members of process group {} survived SIGKILL",
-                    self.pid
-                )));
+                return Err(self.survivors());
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -255,21 +280,49 @@ impl Shared {
 
     /// Kills remaining members while the unreaped leader still pins the group
     /// ID. Errors show up as survivors in [`Shared::has_live_members`].
-    fn sweep(&self) {
+    ///
+    /// Giving up would mean reaping the leader, after which nothing may signal
+    /// the group again. So once `exit_deadline` has passed, this reports the
+    /// survivors through `on_overrun` but keeps killing until none are left.
+    fn sweep(&self, exit_deadline: Duration, on_overrun: impl FnOnce(RuntimeError)) {
         if let Some(cgroup) = &self.cgroup {
             let _ = cgroup.kill();
         }
-        let deadline = Instant::now() + TREE_EXIT_DEADLINE;
+        if self.sweep_group_for(exit_deadline) {
+            return;
+        }
+        on_overrun(self.survivors());
+        // Pausing keeps a process that is stuck in the kernel from costing a
+        // whole core for as long as it exists.
+        let mut pause = POLL_INTERVAL;
+        while !self.sweep_group_for(LATE_SWEEP) {
+            thread::sleep(pause);
+            pause = (pause * 2).min(LATE_SWEEP_MAX_PAUSE);
+        }
+    }
+
+    /// Kills the group until nothing is left to signal. Returns `false` if that
+    /// takes longer than `limit`.
+    fn sweep_group_for(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
         // On Linux one call suffices: `fork` restarts when a signal is pending,
         // so no child can slip past, and the zombie leader makes every call
-        // succeed. macOS gives no such guarantee but skips zombies, so repeat
-        // until nothing is left to signal.
-        while kill_process_group(self.pid, Signal::KILL).is_ok()
-            && !cfg!(target_os = "linux")
-            && Instant::now() < deadline
-        {
-            thread::sleep(POLL_INTERVAL);
+        // succeed. macOS gives no such guarantee but skips zombies, so repeat.
+        // Do not sleep in between: a fork bomb would regrow in the meantime.
+        while kill_process_group(self.pid, Signal::KILL).is_ok() && !cfg!(target_os = "linux") {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
         }
+        true
+    }
+
+    fn survivors(&self) -> RuntimeError {
+        RuntimeError::TerminationFailed(format!(
+            "members of process group {} survived SIGKILL",
+            self.pid
+        ))
     }
 
     /// Checks for survivors after the leader was reaped. Uses only signal `0`,
@@ -360,6 +413,9 @@ fn ignore_gone(result: Result<(), Errno>) -> Result<(), Errno> {
 /// [`SandboxHandle::wait`] resolves only after the leader is reaped and no live
 /// member of its group (or cgroup) remains. Members left behind by a leader
 /// that exits by itself are killed. Dropping the handle kills the tree.
+///
+/// If members are still alive half a second after the leader's exit, `wait`
+/// returns an error. On macOS, killing them then goes on in the background.
 ///
 /// Without a cgroup, a descendant that leaves the group with `setsid()` or
 /// `setpgid()` is not tracked (`OQ-01`).
@@ -516,6 +572,95 @@ mod tests {
                 child.kill().await.unwrap();
             }
             assert_eq!(child.wait().await.unwrap().signal, Some(9));
+        }
+    }
+
+    fn count_lines(program: &str, args: &[&str], keep: impl Fn(&str) -> bool) -> usize {
+        let out = Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} {args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().filter(|line| keep(line.trim())).count()
+    }
+
+    fn live_members(pgid: u32) -> usize {
+        count_lines("ps", &["-A", "-o", "pgid=,stat="], |line| {
+            line.split_once(char::is_whitespace)
+                .is_some_and(|(group, stat)| {
+                    group.parse() == Ok(pgid) && !stat.trim_start().starts_with(['Z', 'X'])
+                })
+        })
+    }
+
+    /// Every process in the tree keeps forking, so whatever escapes one round of
+    /// kills multiplies. If only the leader dies, the reaper faces the bomb at
+    /// full strength. With a deadline of zero it then has to report survivors on
+    /// macOS, and go on to kill them.
+    #[tokio::test]
+    async fn a_fork_bomb_is_wiped_out() {
+        // The bomb holds itself to about 100 processes above the current count,
+        // and expires. The kernel does not apply that limit to root.
+        const BOMB: &str = r#"
+            ulimit -u "$1" || exit 99
+            exec perl -e '
+                $SIG{CHLD} = $SIG{HUP} = "IGNORE";
+                my $end = time + 8;
+                fork while time < $end;
+            '
+        "#;
+        let uid = rustix::process::geteuid();
+        if uid.is_root() {
+            eprintln!("skipped: cannot limit a fork bomb run by root");
+            return;
+        }
+        let uid = uid.as_raw().to_string();
+        // Linux counts threads towards the limit.
+        let threads: &[&str] = if cfg!(target_os = "linux") {
+            &["-L"]
+        } else {
+            &[]
+        };
+        for (deadline, whole_group) in [
+            (TREE_EXIT_DEADLINE, true),
+            (TREE_EXIT_DEADLINE, false),
+            (Duration::ZERO, false),
+        ] {
+            let current = count_lines(
+                "ps",
+                &[threads, &["-U", &uid, "-o", "pid="]].concat(),
+                |_| true,
+            );
+            let mut command = ChildCommand::new("/bin/bash");
+            command
+                .command_mut()
+                .args(["-c", BOMB, "bash", &(current + 100).to_string()])
+                .env("PATH", "/usr/bin:/bin");
+            let bomb = command.spawn_with(deadline).unwrap();
+            let pgid = bomb.pid().unwrap();
+            let started = Instant::now();
+            while live_members(pgid) < 40 {
+                assert!(started.elapsed() < Duration::from_secs(3), "no fork bomb");
+            }
+
+            if whole_group {
+                bomb.kill().await.unwrap();
+            } else {
+                kill_process(bomb.shared.pid, Signal::KILL).unwrap();
+            }
+            let exit = bomb.wait().await;
+            if let Err(err) = &exit {
+                assert!(matches!(err, RuntimeError::TerminationFailed(_)), "{err}");
+                // Well before the bomb would expire by itself.
+                let reported = Instant::now();
+                while live_members(pgid) > 0 {
+                    assert!(
+                        reported.elapsed() < Duration::from_secs(3),
+                        "the bomb outlived the kill"
+                    );
+                }
+            }
+            assert_eq!(live_members(pgid), 0, "{exit:?}");
+            assert!(exit.is_err() || cfg!(target_os = "linux") || !deadline.is_zero());
+            assert_eq!(bomb.wait().await, exit);
         }
     }
 
