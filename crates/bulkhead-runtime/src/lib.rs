@@ -38,6 +38,7 @@ pub mod fd;
 pub mod launcher;
 #[cfg(feature = "microsandbox")]
 pub mod microsandbox;
+mod process;
 pub mod profile;
 pub mod pty;
 pub mod runtime;

@@ -282,6 +282,7 @@ dependencies = [
  "libc",
  "nix",
  "nono",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

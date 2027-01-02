@@ -40,10 +40,11 @@ use bulkhead_runtime::{
     HeadlessStdio, MicrosandboxRuntime, MicrosandboxRuntimeConfig, NonoRuntime, NonoRuntimeConfig,
     check_platform_support, sweep_fds_from, try_run_reexec_entrypoint,
 };
+use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::openpty;
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
 use nix::unistd::Pid;
 use tempfile::TempDir;
@@ -1227,6 +1228,11 @@ async fn run_all_conformance_tests() -> Result<(), String> {
             adapters.push(Adapter::nono(HeadlessStdio::Inherit)?);
             #[cfg(target_os = "linux")]
             report_landlock_fastopen().await?;
+            let nono = Adapter::nono(HeadlessStdio::Null)?;
+            for interactive in [false, true] {
+                test_root_exit_kills_background_processes(&nono, interactive).await?;
+                test_kill_while_forking_leaves_no_survivors(&nono, interactive).await?;
+            }
         }
         Err(RuntimeError::Unsupported(reason)) => {
             println!(
@@ -1605,4 +1611,112 @@ fn test_final_output(adapter: &Adapter) -> Result<(), String> {
         None => Ok(()),
         extra => Err(format!("unexpected trailing output: {extra:?}")),
     }
+}
+
+/// Launches `/bin/sh -c script` sandboxed, with the workspace as `$1`.
+async fn spawn_shell(
+    adapter: &Adapter,
+    dirs: &Dirs,
+    script: &str,
+    interactive: bool,
+) -> Result<Box<dyn SandboxHandle>, String> {
+    let args = ["-c", script, "sh", &path_arg(&dirs.workspace())].map(str::to_owned);
+    let mut spec = adapter.spec(dirs, args.to_vec())?;
+    spec.program = "/bin/sh".to_owned();
+    spec.interactive = interactive;
+    adapter.spawn(spec).await
+}
+
+/// Fails, after cleaning up, if the process group of a finished sandbox still
+/// has members. Zombies get a moment to be reaped by init.
+async fn expect_group_gone(root: u32, context: &str) -> Result<(), String> {
+    let pgid = Pid::from_raw(i32::try_from(root).map_err(|e| e.to_string())?);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while killpg(pgid, None) != Err(Errno::ESRCH) {
+        if Instant::now() >= deadline {
+            let _ = killpg(pgid, Signal::SIGKILL);
+            return Err(format!("{context}: process group {pgid} has survivors"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// A root that exits by itself must not leave background processes running.
+async fn test_root_exit_kills_background_processes(
+    adapter: &Adapter,
+    interactive: bool,
+) -> Result<(), String> {
+    let context = format!("root exit (interactive={interactive})");
+    let dirs = Dirs::new()?;
+    // Ignoring SIGHUP keeps the background process alive when an interactive
+    // session leader exits, as `nohup` would.
+    let script = r#"trap '' HUP; sleep 300 & echo $! > "$1/bg.pid"; exit 7"#;
+    let handle = spawn_shell(adapter, &dirs, script, interactive).await?;
+    let root = handle.pid().ok_or("missing root pid")?;
+
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(handle.wait(), handle.wait())
+    })
+    .await
+    .map_err(|_| format!("{context}: wait timed out"))?;
+    expect_group_gone(root, &context).await?;
+
+    let exit = first.map_err(|e| format!("{context}: wait failed: {e}"))?;
+    if exit.exit_code != Some(7) || second != Ok(exit) {
+        return Err(format!("{context}: unexpected exit {exit:?} / {second:?}"));
+    }
+    // The script got far enough to start the background process.
+    fs::read_to_string(dirs.workspace().join("bg.pid"))
+        .map_err(|e| format!("{context}: background pid missing: {e}"))?;
+    handle
+        .kill()
+        .await
+        .map_err(|e| format!("{context}: kill after exit failed: {e}"))
+}
+
+/// On macOS a child being forked during `killpg` joins the group without
+/// receiving the signal, so a single `killpg` is not enough.
+async fn test_kill_while_forking_leaves_no_survivors(
+    adapter: &Adapter,
+    interactive: bool,
+) -> Result<(), String> {
+    const ROUNDS: u64 = 12;
+    // Several loops fork at once, which makes hitting the window likely.
+    let script = r#"
+        fork() { i=0; while [ $i -lt 100 ]; do sleep 15 & i=$((i+1)); done; wait; }
+        fork & fork & fork & : > "$1/forking"; fork"#;
+    for round in 0..ROUNDS {
+        let context = format!("kill while forking (interactive={interactive}, round={round})");
+        let dirs = Dirs::new()?;
+        let handle = spawn_shell(adapter, &dirs, script, interactive).await?;
+        let root = handle.pid().ok_or("missing root pid")?;
+
+        let forking = dirs.workspace().join("forking");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !forking.exists() {
+            if Instant::now() >= deadline {
+                let _ = handle.kill().await;
+                return Err(format!("{context}: script did not start"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5 * round)).await;
+
+        let (exit, first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(handle.wait(), handle.kill(), handle.kill())
+        })
+        .await
+        .map_err(|_| format!("{context}: kill and wait timed out"))?;
+        expect_group_gone(root, &context).await?;
+
+        first
+            .and(second)
+            .map_err(|e| format!("{context}: kill failed: {e}"))?;
+        let exit = exit.map_err(|e| format!("{context}: wait failed: {e}"))?;
+        if exit.signal != Some(libc::SIGKILL) {
+            return Err(format!("{context}: expected SIGKILL, got {exit:?}"));
+        }
+    }
+    Ok(())
 }
