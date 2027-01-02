@@ -2,7 +2,7 @@
 //! human-submit detection (RFC-001 §5, RFC-006 §6.2).
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, mpsc};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use bulkhead_core::{RuntimeError, TurnActivityObserver};
 use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{OpenptyResult, openpty};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
@@ -36,9 +37,9 @@ const DRAIN_STALL_TIMEOUT: Duration = Duration::from_millis(100);
 /// reported the descriptor ready.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(750);
 
-/// Pause before retrying a stdout that `poll` reports ready but that accepts
-/// nothing.
-const WRITE_RETRY_DELAY: Duration = Duration::from_millis(5);
+/// Pause before retrying a descriptor that `poll` reports ready but that
+/// transfers nothing.
+const RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Streaming byte scanner that counts human submit events (`\r`, `\n`, or
 /// coalesced `\r\n` outside bracketed paste `\x1b[200~ ... \x1b[201~`) across
@@ -159,7 +160,8 @@ impl Drop for TermiosGuard {
 /// Allocated PTY master/slave pair ready to attach to an interactive sandboxed
 /// child process.
 pub struct AllocatedPty {
-    /// Master end retained by the parent supervisor (`FD_CLOEXEC` set).
+    /// Master end retained by the parent supervisor (`FD_CLOEXEC` and
+    /// `O_NONBLOCK` set; every duplicate shares the latter).
     pub master: OwnedFd,
     /// Slave end (`FD_CLOEXEC` set; `dup2` onto FD 0/1/2 clears `FD_CLOEXEC` in
     /// the child while preventing leaks to concurrent spawns in the parent).
@@ -175,14 +177,22 @@ impl fmt::Debug for AllocatedPty {
     }
 }
 
-/// Allocates a dedicated PTY pair with `FD_CLOEXEC` set on both ends and
-/// mirrors the host TTY window size if stdin is a TTY.
+/// Allocates a dedicated PTY pair with `FD_CLOEXEC` set on both ends and a
+/// non-blocking master, and mirrors the host TTY window size if stdin is a TTY.
 pub fn allocate_pty() -> Result<AllocatedPty, RuntimeError> {
     let OpenptyResult { master, slave } = openpty(None, None).map_err(|e| {
         RuntimeError::LaunchFailed(format!("failed to allocate interactive PTY: {e}"))
     })?;
     set_cloexec(&master)?;
     set_cloexec(&slave)?;
+    // Bulkhead alone uses the master's open file description; the sandboxed
+    // program gets the slave's.
+    fcntl(&master, FcntlArg::F_GETFL)
+        .map(|flags| OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK)
+        .and_then(|flags| fcntl(&master, FcntlArg::F_SETFL(flags)))
+        .map_err(|e| {
+            RuntimeError::LaunchFailed(format!("failed to make PTY master non-blocking: {e}"))
+        })?;
     let _ = copy_host_winsize_to(master.as_fd());
     Ok(AllocatedPty { master, slave })
 }
@@ -288,7 +298,7 @@ impl PtyProxy {
                     .name("bulkhead-pty-in".to_owned())
                     .spawn(move || {
                         let _done = done_tx;
-                        forward_tty_stdin(master_write, in_wake_r, observer);
+                        forward_tty_stdin(master_write, in_wake_r, io::stdin().as_fd(), observer);
                     })
                     .map_err(|e| {
                         RuntimeError::LaunchFailed(format!("failed spawning PTY input thread: {e}"))
@@ -393,7 +403,7 @@ impl<'a> HostStdout<'a> {
             match nix::unistd::write(self.as_fd(), chunk) {
                 Ok(n) => bytes = &bytes[n..],
                 Err(Errno::EINTR) => {}
-                Err(Errno::EAGAIN) => std::thread::sleep(WRITE_RETRY_DELAY),
+                Err(Errno::EAGAIN) => std::thread::sleep(RETRY_DELAY),
                 Err(_) => return false,
             }
         }
@@ -485,66 +495,94 @@ fn forward_pty_output(master_read: OwnedFd, wakeup_r: OwnedFd, stdout: BorrowedF
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            // The program can discard its output after `poll` reported it.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(RETRY_DELAY),
             Err(_) => break,
         }
     }
 }
 
+/// Waits until `fd` reports any of `events` or an error condition, and returns
+/// what it reported. Returns `None` as soon as shutdown is requested.
+fn poll_until_wakeup(
+    fd: BorrowedFd<'_>,
+    events: PollFlags,
+    wakeup_r: &OwnedFd,
+) -> Option<PollFlags> {
+    loop {
+        let mut fds = [
+            PollFd::new(fd, events),
+            PollFd::new(wakeup_r.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, PollTimeout::NONE) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => return None,
+        }
+        if fds[1].revents().is_none_or(|ev| !ev.is_empty()) {
+            return None;
+        }
+        match fds[0].revents() {
+            Some(ev) if ev.is_empty() => {}
+            ev => return ev,
+        }
+    }
+}
+
+/// Forwards host terminal input to the PTY until either end closes or shutdown
+/// is requested. Input that the program has not made room for by then is
+/// dropped.
 fn forward_tty_stdin(
     master_write: OwnedFd,
     wakeup_r: OwnedFd,
+    stdin: BorrowedFd<'_>,
     observer: Option<Arc<dyn TurnActivityObserver>>,
 ) {
-    let mut writer = std::fs::File::from(master_write);
-    let mut stdin = io::stdin();
     let mut parser = BracketedPasteEnterParser::new();
     let mut buf = [0u8; 1024];
 
-    loop {
-        let (ev_in, ev_wake) = {
-            let mut fds = [
-                PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
-                PollFd::new(wakeup_r.as_fd(), PollFlags::POLLIN),
-            ];
-            match poll(&mut fds, PollTimeout::NONE) {
-                Ok(_) => (fds[0].revents(), fds[1].revents()),
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break,
-            }
-        };
-
-        // Exit immediately if shutdown was signaled before consuming any
-        // additional host keystrokes.
-        if let Some(ev) = ev_wake
-            && !ev.is_empty()
-        {
+    while let Some(ev) = poll_until_wakeup(stdin, PollFlags::POLLIN, &wakeup_r) {
+        if !ev.contains(PollFlags::POLLIN) {
             break;
         }
-
-        if let Some(ev) = ev_in {
-            if ev.contains(PollFlags::POLLIN) {
-                match stdin.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = &buf[..n];
-                        if let Some(ref obs) = observer {
-                            for _ in 0..parser.feed(chunk) {
-                                obs.on_human_submit();
-                            }
-                        }
-                        if writer.write_all(chunk).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
+        // Reads the descriptor directly: `io::Stdin` would buffer bytes that
+        // `poll` cannot see.
+        let chunk = match nix::unistd::read(stdin, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => &buf[..n],
+            Err(Errno::EINTR) => continue,
+            Err(Errno::EAGAIN) => {
+                std::thread::sleep(RETRY_DELAY);
+                continue;
             }
-            if ev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
-                break;
+            Err(_) => break,
+        };
+        if let Some(ref obs) = observer {
+            for _ in 0..parser.feed(chunk) {
+                obs.on_human_submit();
             }
         }
+        if !write_input(&master_write, chunk, &wakeup_r) {
+            break;
+        }
     }
+}
+
+/// Writes all of `bytes` to the non-blocking PTY master, waiting for the program
+/// to make room. Returns `false` on failure or once shutdown is requested.
+fn write_input(master: &OwnedFd, mut bytes: &[u8], wakeup_r: &OwnedFd) -> bool {
+    while !bytes.is_empty() {
+        if poll_until_wakeup(master.as_fd(), PollFlags::POLLOUT, wakeup_r).is_none() {
+            return false;
+        }
+        match nix::unistd::write(master, bytes) {
+            Ok(n) => bytes = &bytes[n..],
+            Err(Errno::EINTR) => {}
+            Err(Errno::EAGAIN) => std::thread::sleep(RETRY_DELAY),
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 #[allow(unsafe_code)]
@@ -583,6 +621,7 @@ fn copy_host_winsize_to(master: BorrowedFd<'_>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn parser_counts_enter_and_coalesces_crlf_outside_bracketed_paste() {
@@ -639,7 +678,6 @@ mod tests {
     /// Writes to `slave` until nothing downstream accepts more. Returns it with
     /// the number of bytes written.
     fn fill(slave: OwnedFd) -> (std::fs::File, usize) {
-        use nix::fcntl::{FcntlArg, OFlag, fcntl};
         fcntl(&slave, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
         let mut slave = std::fs::File::from(slave);
         let mut written = 0;
@@ -658,7 +696,7 @@ mod tests {
     fn assert_stops_while_stalled(stdout: OwnedFd) {
         let shared = stdout.try_clone().unwrap();
         let is_nonblocking = || {
-            let flags = nix::fcntl::fcntl(&shared, nix::fcntl::FcntlArg::F_GETFL).unwrap();
+            let flags = fcntl(&shared, FcntlArg::F_GETFL).unwrap();
             flags & libc::O_NONBLOCK != 0
         };
         let pty = allocate_pty().unwrap();
@@ -715,6 +753,58 @@ mod tests {
         std::fs::File::from(read).read_to_end(&mut out).unwrap();
         assert!(written > 0);
         assert_eq!(out.len(), written);
+    }
+
+    /// Starts the input thread on a program terminal in raw mode, with a pipe as
+    /// the host's stdin. Returns that pipe, the program's terminal, the shutdown
+    /// trigger, and a receiver that disconnects when the thread ends.
+    fn start_input() -> (std::fs::File, std::fs::File, OwnedFd, mpsc::Receiver<()>) {
+        let pty = allocate_pty().unwrap();
+        let mut raw = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut raw);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &raw).unwrap();
+        let (stdin, keyboard) = create_cloexec_pipe().unwrap();
+        let (wake_r, wake_w) = create_cloexec_pipe().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _done = done_tx;
+            forward_tty_stdin(pty.master, wake_r, stdin.as_fd(), None);
+        });
+        (keyboard.into(), pty.slave.into(), wake_w, done_rx)
+    }
+
+    #[test]
+    fn input_thread_stops_while_program_does_not_read() {
+        let (keyboard, _program, wake, done) = start_input();
+        let (_keyboard, _) = fill(keyboard.into());
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        drop(wake);
+        assert_stops(&done);
+    }
+
+    #[test]
+    fn large_paste_reaches_a_slow_reader_complete() {
+        let (mut keyboard, mut program, _wake, _done) = start_input();
+        let paste: Vec<u8> = (0..30_000)
+            .flat_map(|n| format!("line {n}\n").into_bytes())
+            .collect();
+        let expected = paste.clone();
+        let typing = std::thread::spawn(move || {
+            keyboard.write_all(&paste).unwrap();
+            keyboard
+        });
+
+        std::thread::sleep(Duration::from_millis(200));
+        let mut received = Vec::new();
+        let mut buf = [0u8; 700];
+        while received.len() < expected.len() {
+            let n = program.read(&mut buf).unwrap();
+            received.extend_from_slice(&buf[..n]);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert!(received == expected, "paste was lost or reordered");
+        drop(typing.join().unwrap());
     }
 
     #[test]
