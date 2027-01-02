@@ -93,10 +93,6 @@ const MAX_STATE_DIR_BYTES: usize = 53;
 /// Deadline for the process group to disappear after `SIGKILL`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long to wait for the PTY proxy to flush its last output. Its output
-/// thread blocks for as long as the host's stdout is not being read.
-const PTY_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
-
 /// Deadline for short-lived `msb` control commands.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -923,18 +919,22 @@ fn spawn_vm_actor(mut vm: VmSession, mut sigchld: Signals) -> MicrosandboxHandle
             }
         }
 
-        let (contained, result) = finish_teardown(vm.pgid, &mut vm.child).await;
+        // Runs alongside the teardown, because `msb` cannot finish exiting while
+        // the PTY holds output that nobody reads. Restores the host terminal, so
+        // it is usable once `kill()` returns.
+        let pty_proxy = vm.pty_proxy.take();
+        let pty_shutdown = async move {
+            if let Some(mut proxy) = pty_proxy {
+                let _ = tokio::task::spawn_blocking(move || proxy.shutdown()).await;
+            }
+        };
+        let ((contained, result), ()) =
+            tokio::join!(finish_teardown(vm.pgid, &mut vm.child), pty_shutdown);
         kill_rx.close();
         while let Ok(reply) = kill_rx.try_recv() {
             kill_replies.push(reply);
         }
         drop(vm.headless_tether.take());
-        // Restores the host terminal, so it is usable once `kill()` returns. That
-        // happens before the proxy joins its threads, which may be blocked.
-        if let Some(mut proxy) = vm.pty_proxy.take() {
-            let shutdown = tokio::task::spawn_blocking(move || proxy.shutdown());
-            let _ = tokio::time::timeout(PTY_SHUTDOWN_TIMEOUT, shutdown).await;
-        }
         for reply in kill_replies {
             let _ = reply.send(contained.clone());
         }
