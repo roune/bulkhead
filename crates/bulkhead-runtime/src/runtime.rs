@@ -483,8 +483,10 @@ fn attach_inherited_fds_pre_exec<const N: usize>(cmd: &mut Command, fds: [RawFd;
 /// member survives `SIGKILL`. Descendants that leave the group with `setsid()`
 /// or `setpgid()` are not tracked (`OQ-01`).
 ///
-/// If members outlive the deadline, `wait()` fails at once, and the adapter goes
-/// on killing them in the background until the group is empty.
+/// Members get one second after the root's exit to disappear. If any are left,
+/// `wait()` fails. On macOS, where one signal to the group can miss members, the
+/// adapter then goes on killing them in the background until none are left to
+/// signal. On Linux one signal reaches them all, so it is not repeated.
 ///
 /// Once `wait()` has a result, `kill()` sends no signal. It returns `Ok(())`
 /// after a clean exit, and otherwise the error that `wait()` reports.

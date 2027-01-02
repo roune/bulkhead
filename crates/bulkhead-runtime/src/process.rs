@@ -5,8 +5,13 @@
 //! process is reaped. One reaper thread therefore owns reaping. It waits with
 //! `WNOWAIT`, so it can kill what the root left behind while the exited root
 //! still reserves the ID. Other threads signal only under the state lock and
-//! only before the reaper takes over. If the group outlives the deadline, the
-//! reaper reports that, but keeps killing and does not reap until it is gone.
+//! only before the reaper takes over.
+//!
+//! On macOS one signal to the group can miss members, so the reaper repeats it.
+//! If members can still be signalled at the deadline, the reaper reports that,
+//! but keeps killing and does not reap the root until none are left. On Linux
+//! one signal reaches every member, and the reaper sends no more. Any that have
+//! not exited by the deadline are reported after the root was reaped.
 //!
 //! This uses [`std::process::Child`] because `tokio::process::Child` reaps as
 //! soon as it observes the exit.
@@ -32,10 +37,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Bound on the group disappearing after the root has exited.
 const GROUP_EXIT_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Length of one unpaused round of kills after the deadline.
+/// Length of one unpaused burst of kills after the deadline.
 const SWEEP_BURST: Duration = Duration::from_millis(100);
 
-/// Longest pause between those rounds, so that a process stuck in the kernel
+/// Longest pause between those bursts, so that a process stuck in the kernel
 /// does not keep a core busy for good.
 const MAX_SWEEP_PAUSE: Duration = Duration::from_secs(1);
 
@@ -135,8 +140,9 @@ impl RootProcess {
     }
 
     /// Waits until the root is reaped and no live member of its process group
-    /// remains. Fails if any member outlives the deadline; the reaper then goes
-    /// on killing them, but the result stays. Repeatable and cancel-safe.
+    /// remains. Fails if any member outlives the deadline. On macOS the reaper
+    /// then goes on killing them, but the result stays. Repeatable and
+    /// cancel-safe.
     pub(crate) async fn wait(&self) -> Result<SandboxExit, RuntimeError> {
         let mut exit_rx = self.exit_rx.clone();
         let exit = match exit_rx.wait_for(Option::is_some).await {
@@ -223,19 +229,26 @@ impl Shared {
         *self.lock() = true;
 
         let deadline = Instant::now() + group_exit_deadline;
-        if !self.sweep(deadline) {
-            publish(Err(self.survivors()));
-            // Reaping now would give up the group ID, and with it the only way
-            // to reach the survivors.
-            let mut pause = POLL_INTERVAL;
-            while !self.sweep(Instant::now() + SWEEP_BURST) {
-                thread::sleep(pause);
-                pause = (pause * 2).min(MAX_SWEEP_PAUSE);
+        let mut publish = Some(publish);
+        // On Linux one round suffices: `fork` restarts when a signal is pending,
+        // so no child can slip past, and the zombie root makes every call
+        // succeed. macOS gives no such guarantee but skips zombies, so repeat
+        // until nothing is left to signal.
+        repeat_until_done(
+            || kill_process_group(self.pid, Signal::KILL).is_err() || cfg!(target_os = "linux"),
+            deadline,
+            || {
+                if let Some(publish) = publish.take() {
+                    publish(Err(self.survivors()));
+                }
+            },
+        );
+        match publish {
+            Some(publish) => publish(self.reap_swept(&mut child, deadline)),
+            None => {
+                let _ = child.wait();
             }
-            let _ = child.wait();
-            return;
         }
-        publish(self.reap_swept(&mut child, deadline));
     }
 
     /// Waits for the root to exit without reaping it.
@@ -290,34 +303,36 @@ impl Shared {
             self.pid
         ))
     }
-
-    /// Kills the remaining members while the unreaped root still reserves the
-    /// group ID. Returns whether nothing was left to signal before `deadline`.
-    fn sweep(&self, deadline: Instant) -> bool {
-        let signalled = || kill_process_group(self.pid, Signal::KILL).is_ok();
-        // On Linux one call suffices: `fork` restarts when a signal is pending,
-        // so no child can slip past, and the zombie root makes every call
-        // succeed. macOS gives no such guarantee but skips zombies, so repeat
-        // until nothing is left to signal.
-        if cfg!(target_os = "linux") {
-            signalled();
-            return true;
-        }
-        repeat_while(signalled, deadline)
-    }
 }
 
-/// Calls `signalled` until it returns `false`, or gives up at `deadline` and
-/// returns `false`. Does not pause between calls: children of a fork bomb that
-/// missed one signal would use the time to fork again.
-fn repeat_while(mut signalled: impl FnMut() -> bool, deadline: Instant) -> bool {
-    while signalled() {
-        if Instant::now() >= deadline {
-            return false;
+/// Calls `kill_round` until it returns `true`. If that has not happened by
+/// `deadline`, calls `on_overrun` once, right away, and then carries on: giving
+/// up would mean reaping the root, after which nothing may signal the group.
+fn repeat_until_done(
+    mut kill_round: impl FnMut() -> bool,
+    deadline: Instant,
+    on_overrun: impl FnOnce(),
+) {
+    // Does not pause between rounds: children of a fork bomb that missed one
+    // signal would use the time to fork again.
+    let mut done_by = |deadline| {
+        while !kill_round() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
         }
-        thread::yield_now();
+        true
+    };
+    if done_by(deadline) {
+        return;
     }
-    true
+    on_overrun();
+    let mut pause = POLL_INTERVAL;
+    while !done_by(Instant::now() + SWEEP_BURST) {
+        thread::sleep(pause);
+        pause = (pause * 2).min(MAX_SWEEP_PAUSE);
+    }
 }
 
 /// Checks for survivors after the root was reaped. Sends only signal `0`,
@@ -491,23 +506,39 @@ mod tests {
         command
     }
 
+    /// A member stuck in the kernel can keep the rounds going for good, so the
+    /// overrun must be reported before they end.
+    #[test]
+    fn kill_rounds_go_on_after_the_overrun_is_reported() {
+        let rounds = std::cell::Cell::new(0);
+        let mut reported_after = Vec::new();
+        repeat_until_done(
+            || {
+                rounds.set(rounds.get() + 1);
+                rounds.get() == 50
+            },
+            Instant::now(),
+            || reported_after.push(rounds.get()),
+        );
+        assert_eq!(reported_after, [1]);
+        assert_eq!(rounds.get(), 50);
+    }
+
     /// Whether a pause lets a fork bomb survive is a matter of luck, so check
     /// for the pause itself. The shortest gap does not depend on machine load.
     #[test]
-    fn kills_are_repeated_without_a_pause() {
-        let mut calls = Vec::new();
-        let far = Instant::now() + Duration::from_secs(60);
-        assert!(repeat_while(
+    fn kill_rounds_follow_each_other_without_a_pause() {
+        let mut rounds = Vec::new();
+        repeat_until_done(
             || {
-                calls.push(Instant::now());
-                calls.len() < 200
+                rounds.push(Instant::now());
+                rounds.len() == 200
             },
-            far
-        ));
-        let shortest = calls.windows(2).map(|pair| pair[1] - pair[0]).min();
+            Instant::now() + Duration::from_secs(60),
+            || panic!("overrun"),
+        );
+        let shortest = rounds.windows(2).map(|pair| pair[1] - pair[0]).min();
         assert!(shortest.unwrap() < POLL_INTERVAL / 4, "{shortest:?}");
-
-        assert!(!repeat_while(|| true, Instant::now()));
     }
 
     #[tokio::test]
@@ -533,6 +564,12 @@ mod tests {
                 root.kill().unwrap();
             }
             let exit = root.wait().await;
+            if deadline.is_zero() && cfg!(target_os = "macos") {
+                assert!(
+                    matches!(exit, Err(RuntimeError::TerminationFailed(_))),
+                    "{exit:?}"
+                );
+            }
             if exit.is_err() {
                 // The reaper keeps going. It has to win before the bomb expires.
                 let end = Instant::now() + Duration::from_secs(4);
