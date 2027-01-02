@@ -5,9 +5,9 @@ use std::fmt;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bulkhead_core::{BoxFuture, Runtime, RuntimeError, RuntimeSpec, SandboxExit, SandboxHandle};
@@ -27,11 +27,11 @@ use crate::seccomp_proxy::{SECCOMP_HANDOFF_ACK, SeccompProxyMediator, extract_ch
 /// names across concurrent spawns.
 static SESSION_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Stdio wiring used by [`NonoRuntime`] when `RuntimeSpec::interactive` is
-/// `false` (headless mode).
+/// Stdio wiring used by the local runtime adapters when
+/// `RuntimeSpec::interactive` is `false` (headless mode).
 ///
-/// Headless stdin is always wired to `/dev/null` (`Stdio::null()`) so the
-/// sandboxed agent can never read from or block on the host controlling TTY.
+/// The sandboxed agent's stdin is always at end of file, so it can never read
+/// from or block on the host controlling TTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeadlessStdio {
     /// Inherit parent stdout and stderr (`stdin = null`). Default for CLI runs.
@@ -601,7 +601,14 @@ fn spawn_child_actor(
     }
 }
 
-fn ensure_private_dir_owned_by_self(dir: &Path) -> Result<(), RuntimeError> {
+pub(crate) fn exit_status_to_sandbox_exit(status: ExitStatus) -> SandboxExit {
+    SandboxExit {
+        exit_code: status.code(),
+        signal: status.signal(),
+    }
+}
+
+pub(crate) fn ensure_private_dir_owned_by_self(dir: &Path) -> Result<(), RuntimeError> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -644,7 +651,10 @@ fn ensure_private_dir_owned_by_self(dir: &Path) -> Result<(), RuntimeError> {
     }
 }
 
-fn create_unique_session_dir(sandbox_root: &Path, run_id: &str) -> Result<PathBuf, RuntimeError> {
+pub(crate) fn create_unique_session_dir(
+    sandbox_root: &Path,
+    run_id: &str,
+) -> Result<PathBuf, RuntimeError> {
     let seq = SESSION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let leaf = format!("{run_id}-{pid}-{seq}");
@@ -663,7 +673,7 @@ fn create_unique_session_dir(sandbox_root: &Path, run_id: &str) -> Result<PathBu
     Ok(path)
 }
 
-fn create_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, RuntimeError> {
+pub(crate) fn create_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, RuntimeError> {
     let path = parent.join(name);
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
@@ -676,17 +686,17 @@ fn create_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, RuntimeEr
     Ok(path)
 }
 
-struct SessionDirGuard {
+pub(crate) struct SessionDirGuard {
     path: PathBuf,
     cleanup: bool,
 }
 
 impl SessionDirGuard {
-    fn new(path: PathBuf, cleanup: bool) -> Self {
+    pub(crate) fn new(path: PathBuf, cleanup: bool) -> Self {
         Self { path, cleanup }
     }
 
-    fn disarm_and_clone(&mut self) -> Self {
+    pub(crate) fn disarm_and_clone(&mut self) -> Self {
         let transferred = Self {
             path: self.path.clone(),
             cleanup: self.cleanup,

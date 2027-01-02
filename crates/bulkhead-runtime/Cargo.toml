@@ -9,6 +9,12 @@ rust-version = "1.95"
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Second `Runtime` adapter (RFC-003): hardware-isolated microVMs driven through
+# a host-installed `msb` executable. Adds no crate dependencies.
+microsandbox = []
+
 [dependencies]
 bulkhead-core = { path = "../bulkhead-core" }
 # Pinned per RFC-001 (v0.83.0, default-features = false) and strictly
@@ -21,10 +27,13 @@ libc = "0.2"
 nix = { version = "0.31", features = ["fs", "poll", "process", "signal", "term", "user"] }
 # Safe `waitid(WNOWAIT)`, which `nix` does not expose on macOS.
 rustix = { version = "1.1", features = ["process"] }
-tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# Self-reference compiles the optional adapter into tests, clippy
+# `--all-targets`, and CI while `cargo build` keeps the default feature set.
+bulkhead-runtime = { path = ".", features = ["microsandbox"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 

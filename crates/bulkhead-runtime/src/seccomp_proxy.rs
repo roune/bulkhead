@@ -7,17 +7,28 @@
 //! `SeccompOpts::network_baseline()` traps `connect(2)`, `bind(2)`, `sendto(2)`,
 //! `sendmsg(2)`, and `sendmmsg(2)` so the parent supervisor confines outbound
 //! TCP strictly to loopback (`127.0.0.1:<proxy_port>` / `[::1]:<proxy_port>`)
-//! and denies `bind(2)` and ungranted `AF_UNIX` connections.
+//! and denies `bind(2)` and `AF_UNIX` destinations.
 //!
 //! # Security Boundary Note (`SECCOMP_USER_NOTIF_FLAG_CONTINUE` TOCTOU)
 //!
 //! Because `seccomp-notify` inspects userspace `sockaddr`/`msghdr` pointers via
 //! `/proc/<tid>/mem` prior to kernel `move_addr_to_kernel`, authorizing with
 //! `SECCOMP_USER_NOTIF_FLAG_CONTINUE` carries a documented multi-threaded
-//! userspace TOCTOU window (Landlock V4+ still enforces destination TCP port
-//! `proxy_port` and blocks all other ports without TOCTOU). Full TOCTOU-free
-//! Linux network isolation (`CLONE_NEWNET` with loopback-only routing or
-//! microVM isolation) is tracked in RFC-003.
+//! userspace TOCTOU window: another thread can replace the address after this
+//! check. What the other layers leave open differs by family (RFC-003 §5.1):
+//!
+//! - **`AF_INET` / `AF_INET6`:** the IP address can still be raced. Landlock V4+
+//!   checks the destination TCP port on the kernel's own copy, so a racing
+//!   program can reach another host, but only on `proxy_port`. On the CI kernel
+//!   this also holds for `sendto(MSG_FASTOPEN)`; older kernels were not tested.
+//! - **`AF_UNIX`:** closed by the static filter in `unix_socket_filter`. This
+//!   module does not check the socket's own domain, and Landlock V6 does not
+//!   restrict pathname sockets, so the sandbox is kept from creating an
+//!   `AF_UNIX` socket that accepts a destination. Refusing `AF_UNIX` addresses
+//!   here is a second layer.
+//!
+//! Full TOCTOU-free Linux network isolation (`CLONE_NEWNET` with loopback-only
+//! routing or microVM isolation) is tracked in RFC-003.
 
 use std::fmt;
 use std::io;

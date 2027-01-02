@@ -16,7 +16,6 @@
 //! This uses [`std::process::Child`] because `tokio::process::Child` reaps as
 //! soon as it observes the exit.
 
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -30,6 +29,8 @@ use rustix::process::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+
+use crate::runtime::exit_status_to_sandbox_exit;
 
 /// Pause between polls while killed processes finish exiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -291,10 +292,7 @@ impl Shared {
             }
             thread::sleep(POLL_INTERVAL);
         }
-        Ok(SandboxExit {
-            exit_code: status.code(),
-            signal: status.signal(),
-        })
+        Ok(exit_status_to_sandbox_exit(status))
     }
 
     fn survivors(&self) -> RuntimeError {
