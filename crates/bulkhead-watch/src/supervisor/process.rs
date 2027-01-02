@@ -35,10 +35,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Bound on waiting for a killed tree to disappear before reporting survivors.
 const TREE_EXIT_DEADLINE: Duration = Duration::from_millis(500);
 
-/// Length of each round of kills once survivors have been reported.
+/// Length of each burst of kill rounds once survivors have been reported.
 const LATE_SWEEP: Duration = Duration::from_millis(100);
 
-/// Longest pause between those rounds.
+/// Longest pause between those bursts.
 const LATE_SWEEP_MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// Joins the cgroup before `exec`, so the program cannot fork outside it.
@@ -339,7 +339,7 @@ fn repeat_until_done(
         return;
     }
     on_overrun();
-    // Pausing now and then keeps a process that is stuck in the kernel from
+    // Pausing between bursts keeps a process that is stuck in the kernel from
     // costing a whole core for as long as it exists.
     let mut pause = POLL_INTERVAL;
     while !done_within(LATE_SWEEP) {
@@ -426,7 +426,7 @@ fn ignore_gone(result: Result<(), Errno>) -> Result<(), Errno> {
 /// member of its group (or cgroup) remains. Members left behind by a leader
 /// that exits by itself are killed. Dropping the handle kills the tree.
 ///
-/// If members are still alive half a second after the leader's exit, `wait`
+/// If members are still alive about half a second after the leader's exit, `wait`
 /// returns an error. On macOS, killing them then goes on in the background for
 /// as long as this process lives.
 ///
