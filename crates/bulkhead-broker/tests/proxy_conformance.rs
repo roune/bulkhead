@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use bulkhead_broker::ReverseProxy;
 use bulkhead_broker::upstream::tls_config_with_roots;
 use bulkhead_core::{
-    AuditEvent, AuditEventKind, AuditSink, Decision, DecisionReason, PolicyMode, RevocationReason,
-    TrafficClass, TripwireKind, UsageExtractionStatus,
+    AuditError, AuditEvent, AuditEventKind, AuditPermit, AuditSink, BoxFuture, Decision,
+    DecisionReason, PolicyMode, RevocationReason, TrafficClass, TripwireKind,
+    UsageExtractionStatus,
 };
 use bulkhead_watch::audit::{AuditSinkConfig, AuditWriterBackend, JsonlAuditSink};
 use bytes::Bytes;
@@ -551,6 +552,52 @@ async fn misplaced_placeholders_kill_the_session_before_any_upstream_hit() {
         }
     }
     assert!(!upstream.saw("bk_ph_v1_"));
+}
+
+/// Injecting `stream_options` re-serializes the body, which would turn an escaped
+/// placeholder the pre-flight scan cannot see into a literal one.
+#[tokio::test]
+async fn stream_usage_injection_never_unescapes_a_placeholder() {
+    let upstream = Upstream::echo_ok().await;
+    let origin = format!("http://{}", upstream.addr);
+    let toml = policy(&origin, "")
+        + &format!(
+            r#"
+[[routes]]
+id = "openai-chat"
+transport = "pattern_a"
+target = {{ local_prefix = "/oai", origin = "{origin}" }}
+match = {{ methods = ["POST"], paths = ["/v1/chat/completions"], class = "llm", role = "inference" }}
+usage_format = "openai_chat"
+inject_openai_stream_usage = true
+"#
+        );
+    let session = Session::start(&toml).await;
+    let placeholder = session.placeholder("llm");
+    let mut client = session.client().await;
+    let request =
+        || Request::post("/oai/v1/chat/completions").header("content-type", "application/json");
+
+    let clean = client
+        .send(request(), r#"{"stream":true,"x":"caf\u00e9"}"#)
+        .await
+        .unwrap();
+    assert_eq!(clean.status(), 200);
+    assert!(upstream.saw(r#""stream_options":{"include_usage":true}"#));
+
+    let escaped = placeholder.replacen("bk_", "bk\\u005f", 1);
+    let body = format!(r#"{{"stream":true,"x":"{escaped}"}}"#);
+    let blocked = client.send(request(), body.into_bytes()).await.unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert_eq!(upstream.hits(), 1);
+    assert!(!upstream.saw(&placeholder));
+    assert_eq!(
+        session.proxy.lease().revocation_reason(),
+        Some(RevocationReason::Tripwire(TripwireKind::PlaceholderExfil))
+    );
+    let events = session.finish().await;
+    let records = requests(&events);
+    assert!(matches!(records[1].decision, Decision::Tripwire { .. }));
 }
 
 /// Resumes a stalled backend on drop, so a failing test cannot hang.
@@ -1432,6 +1479,62 @@ async fn an_already_faulted_sink_yields_503_and_no_upstream_hit() {
     assert_eq!(first.status(), 503);
     assert!(proxy.lease().is_revoked());
     assert_eq!(upstream.hits(), 0);
+}
+
+/// Sink that still hands out permits after it has stopped being healthy.
+struct LateSink {
+    inner: JsonlAuditSink,
+    healthy: Arc<AtomicBool>,
+}
+
+impl AuditSink for LateSink {
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::SeqCst)
+    }
+
+    fn reserve(&self) -> Result<Box<dyn AuditPermit>, AuditError> {
+        self.inner.reserve()
+    }
+
+    fn record_and_wait(&self, event: AuditEvent) -> BoxFuture<'_, Result<u64, AuditError>> {
+        self.inner.record_and_wait(event)
+    }
+
+    fn flush(&self) -> BoxFuture<'_, Result<(), AuditError>> {
+        self.inner.flush()
+    }
+}
+
+#[tokio::test]
+async fn a_permit_from_an_unhealthy_sink_is_not_enough_to_forward() {
+    let upstream = Upstream::echo_ok().await;
+    let healthy = Arc::new(AtomicBool::new(true));
+    let toml = policy(&format!("http://{}", upstream.addr), "");
+    let session = Session::start_with(&toml, |c| {
+        let backend = FaultyBackend {
+            armed: Arc::default(),
+            stalled: Arc::default(),
+        };
+        c.audit = Arc::new(LateSink {
+            inner: JsonlAuditSink::with_backend(backend, AuditSinkConfig::new(4)).unwrap(),
+            healthy: Arc::clone(&healthy),
+        });
+    })
+    .await;
+    let mut client = session.client().await;
+    let request = || Request::get("/open/x");
+    assert_eq!(client.send(request(), "").await.unwrap().status(), 200);
+    healthy.store(false, Ordering::SeqCst);
+    // The health watch may close the connection before the request is read.
+    if let Ok(response) = client.send(request(), "").await {
+        assert_eq!(response.status(), 503);
+    }
+    assert_eq!(upstream.hits(), 1);
+    eventually("revocation", || session.proxy.lease().is_revoked()).await;
+    assert_eq!(
+        session.proxy.lease().revocation_reason(),
+        Some(RevocationReason::AuditFailed)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

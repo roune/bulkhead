@@ -559,6 +559,13 @@ mod tests {
             blocked("api.example.com", &["1.1.1.1", "169.254.169.254"], false),
             Some(("safety-floor.metadata".to_owned(), true))
         );
+        // Metadata addresses are examined first; the others must be reached too.
+        for bad in ["10.0.0.1", "169.254.1.1", "127.0.0.1", "::ffff:10.0.0.1"] {
+            for answer in [[bad, "1.1.1.1"], ["1.1.1.1", bad]] {
+                let verdict = blocked("api.example.com", &answer, false);
+                assert!(matches!(verdict, Some((_, false))), "{answer:?}");
+            }
+        }
     }
 
     #[test]

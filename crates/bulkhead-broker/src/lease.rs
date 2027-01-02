@@ -63,6 +63,27 @@ struct CredentialTable {
 struct ConnectionEntry {
     token: CancellationToken,
     grace: Arc<AtomicBool>,
+    unflushed: Unflushed,
+}
+
+/// Whether response bytes handed to a connection may not have reached its socket
+/// yet. Set by whoever produces them and cleared by [`GatedIo`], which `hyper`
+/// flushes only once its own write buffer is empty.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Unflushed(Arc<AtomicBool>);
+
+impl Unflushed {
+    pub(crate) fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -163,8 +184,10 @@ impl SessionLease {
     /// Revokes the session but leaves the calling connection open so it can
     /// flush one diagnostic `403` (RFC-004 §3.2).
     ///
-    /// Only valid on HTTP/1.1, where the caller's connection carries exactly one
-    /// request and therefore no sibling stream that could keep draining.
+    /// Only valid on HTTP/1.1, where no sibling stream can keep draining. A
+    /// pipelined request may still be running while the previous response sits in
+    /// the write buffer; the grace would deliver that too, so such a caller is
+    /// closed like any other connection and gets no `403`.
     pub(crate) fn revoke_except_caller(
         &self,
         reason: RevocationReason,
@@ -183,9 +206,11 @@ impl SessionLease {
             state.revoked = Some(reason);
             let mut drained = std::mem::take(&mut state.connections);
             if let Some(id) = caller {
-                if let Some(entry) = drained.remove(&id) {
-                    entry.grace.store(true, Ordering::Release);
-                    state.connections.insert(id, entry);
+                if drained.get(&id).is_some_and(|e| !e.unflushed.is_set()) {
+                    if let Some(entry) = drained.remove(&id) {
+                        entry.grace.store(true, Ordering::Release);
+                        state.connections.insert(id, entry);
+                    }
                 }
             }
             self.inner.revoked_fast.store(true, Ordering::Release);
@@ -264,6 +289,7 @@ impl SessionLease {
     pub(crate) fn register_connection(&self) -> Result<ConnectionLease, LeaseRevoked> {
         let token = CancellationToken::new();
         let grace = Arc::new(AtomicBool::new(false));
+        let unflushed = Unflushed::default();
         let mut state = self.state();
         if state.revoked.is_some() {
             return Err(LeaseRevoked);
@@ -275,6 +301,7 @@ impl SessionLease {
             ConnectionEntry {
                 token: token.clone(),
                 grace: Arc::clone(&grace),
+                unflushed: unflushed.clone(),
             },
         );
         drop(state);
@@ -283,6 +310,7 @@ impl SessionLease {
             id,
             token,
             grace,
+            unflushed,
         })
     }
 
@@ -406,6 +434,7 @@ pub(crate) struct ConnectionLease {
     id: u64,
     token: CancellationToken,
     grace: Arc<AtomicBool>,
+    unflushed: Unflushed,
 }
 
 impl ConnectionLease {
@@ -417,12 +446,18 @@ impl ConnectionLease {
         &self.token
     }
 
+    /// Must be marked for every piece of a response handed to the connection.
+    pub(crate) const fn unflushed(&self) -> &Unflushed {
+        &self.unflushed
+    }
+
     /// Wraps the accepted socket so its writes obey the lease.
     pub(crate) fn gate<S>(&self, io: S) -> GatedIo<S> {
         GatedIo {
             io,
             lease: self.lease.clone(),
             grace: Some(Arc::clone(&self.grace)),
+            unflushed: Some(self.unflushed.clone()),
         }
     }
 }
@@ -439,6 +474,7 @@ pub(crate) struct GatedIo<S> {
     io: S,
     lease: SessionLease,
     grace: Option<Arc<AtomicBool>>,
+    unflushed: Option<Unflushed>,
 }
 
 impl<S> GatedIo<S> {
@@ -448,6 +484,7 @@ impl<S> GatedIo<S> {
             io,
             lease,
             grace: None,
+            unflushed: None,
         }
     }
 }
@@ -468,7 +505,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GatedIo<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Self { io, lease, grace } = self.get_mut();
+        let Self {
+            io, lease, grace, ..
+        } = self.get_mut();
         lease.gated_write(grace.as_deref(), || Pin::new(io).poll_write(cx, buf))
     }
 
@@ -477,7 +516,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GatedIo<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let Self { io, lease, grace } = self.get_mut();
+        let Self {
+            io, lease, grace, ..
+        } = self.get_mut();
         lease.gated_write(grace.as_deref(), || {
             Pin::new(io).poll_write_vectored(cx, bufs)
         })
@@ -488,7 +529,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GatedIo<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        if let (Poll::Ready(Ok(())), Some(unflushed)) = (&flushed, &self.unflushed) {
+            unflushed.clear();
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

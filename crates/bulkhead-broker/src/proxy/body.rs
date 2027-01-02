@@ -29,6 +29,7 @@ use super::Shared;
 use super::canonical::placeholder_tripwire;
 use super::record::{RequestFlags, RequestRecord};
 use crate::canary::{CanaryHit, PlaceholderMatcher, RollingScanner, ScannedPrefix};
+use crate::lease::Unflushed;
 use crate::upstream::Origin;
 use crate::usage::PassiveUsageTee;
 
@@ -180,7 +181,7 @@ impl Preflight {
         (self.rest.is_none() && self.extra.is_empty()).then_some(&self.head)
     }
 
-    /// Replaces a fully buffered body.
+    /// Replaces a fully buffered body. The caller must have scanned `body`.
     pub(crate) fn replace(&mut self, body: Vec<u8>) {
         self.buffered = body.len() as u64;
         self.head = body;
@@ -469,6 +470,7 @@ pub(crate) struct MeteredBody {
     record: Option<RequestRecord>,
     tee: Option<PassiveUsageTee>,
     connection: Option<(Origin, SendRequest<UploadBody>)>,
+    unflushed: Unflushed,
     expected_len: Option<u64>,
     cancelled: Cancelled,
 }
@@ -489,6 +491,7 @@ impl MeteredBody {
         record: RequestRecord,
         tee: Option<PassiveUsageTee>,
         connection: (Origin, SendRequest<UploadBody>),
+        unflushed: Unflushed,
     ) -> Self {
         let expected_len = inner.size_hint().exact();
         let cancelled = shared.lease.cancelled_owned();
@@ -498,6 +501,7 @@ impl MeteredBody {
             record: Some(record),
             tee,
             connection: Some(connection),
+            unflushed,
             expected_len,
             cancelled,
         };
@@ -608,6 +612,7 @@ impl Body for MeteredBody {
                     this.finalize(false);
                     return Poll::Ready(Some(Err(BodyAbort::Revoked)));
                 }
+                this.unflushed.mark();
                 Poll::Ready(Some(Ok(frame)))
             }
         }

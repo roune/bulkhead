@@ -6,9 +6,11 @@
 //! reservation, placeholder and metadata floor, policy, budget, credential swap,
 //! then a forward that is raced against revocation.
 //!
-//! Both sides of the proxy speak HTTP/1.1 only, so a connection carries at most
-//! one request and the diagnostic `403` after an in-band revocation has no
-//! sibling streams to leak. HTTP/2 arrives with the Pattern B work.
+//! Both sides of the proxy speak HTTP/1.1 only, so a connection handles one
+//! request at a time and the diagnostic `403` after an in-band revocation has no
+//! sibling streams to leak. A pipelined request can start before the previous
+//! response has left the write buffer; its connection gets no `403` and closes
+//! at once. HTTP/2 arrives with the Pattern B work.
 
 mod body;
 mod canonical;
@@ -39,7 +41,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ClientConfig;
 use thiserror::Error;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -578,6 +581,7 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
             match listener.accept().await {
                 Ok((socket, _)) => match shared.lease.register_connection() {
                     Ok(conn) => {
+                        let _ = socket.set_nodelay(true);
                         let task = serve_connection(Arc::clone(&shared), conn, socket, slot);
                         shared.tasks.spawn(task);
                     }
@@ -595,13 +599,12 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
-async fn serve_connection(
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     shared: Arc<Shared>,
     conn: ConnectionLease,
-    socket: TcpStream,
+    socket: S,
     _slot: OwnedSemaphorePermit,
 ) {
-    let _ = socket.set_nodelay(true);
     let io = TokioIo::new(conn.gate(socket));
     let token = conn.token().clone();
     let conn = Arc::new(conn);
@@ -609,7 +612,11 @@ async fn serve_connection(
         let shared = Arc::clone(&shared);
         service_fn(move |request| {
             let (shared, conn) = (Arc::clone(&shared), Arc::clone(&conn));
-            async move { Ok::<_, Infallible>(pipeline::handle(shared, conn, request).await) }
+            async move {
+                let response = pipeline::handle(shared, Arc::clone(&conn), request).await;
+                conn.unflushed().mark();
+                Ok::<_, Infallible>(response)
+            }
         })
     };
     let connection = http1::Builder::new()
@@ -651,5 +658,222 @@ async fn watch_revocation(shared: Arc<Shared>) {
         biased;
         _ = shared.lease.revoked() => shared.close_session().await,
         () = shared.shutdown.cancelled() => {}
+    }
+}
+
+/// Revocation over an in-memory socket, where a full buffer stays full until the
+/// test reads. Kernel buffers are too large and too variable for that.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulkhead_watch::audit::{AuditSinkConfig, JsonlAuditSink};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::net::TcpStream;
+
+    const KIB: usize = 1024;
+
+    /// Proxy whose second internal call is a hard stop.
+    async fn start(origin: SocketAddr, max_calls: u32) -> ReverseProxy {
+        let policy = format!(
+            r#"
+[policy]
+schema_version = 1
+id = "grace"
+version = "1.0.0"
+
+[sandbox]
+allow_loopback_upstream = true
+
+[[routes]]
+id = "open-api"
+transport = "pattern_a"
+target = {{ local_prefix = "/open", origin = "http://{origin}" }}
+match = {{ methods = ["GET", "POST"], paths = ["/**"], class = "internal" }}
+
+[budgets.internal]
+max_calls = {max_calls}
+on_exhausted = "hard_stop"
+
+[accounting]
+max_buffered_scan_bytes = {}
+"#,
+            16 * KIB
+        );
+        let session =
+            SessionId::from_bytes(origin.port().to_be_bytes().repeat(2).try_into().unwrap());
+        let path = std::env::temp_dir().join(format!(
+            "bulkhead-grace-{}-{session}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let sink = JsonlAuditSink::open(&path, AuditSinkConfig::default()).unwrap();
+        // The writer keeps its descriptor; nothing here reads the log.
+        let _ = std::fs::remove_file(&path);
+        ReverseProxy::start(ReverseProxyConfig::new(
+            RunId::new("20270101T000000Z", &session).unwrap(),
+            SessionLease::new(session),
+            Arc::new(CompiledPolicy::from_toml_str(&policy).unwrap()),
+            Arc::new(sink),
+            vec![],
+        ))
+        .await
+        .unwrap()
+    }
+
+    /// Serves one end of an in-memory socket and returns the other.
+    async fn connect(proxy: &ReverseProxy, capacity: usize) -> DuplexStream {
+        let (client, server) = duplex(capacity);
+        let shared = Arc::clone(&proxy.shared);
+        let conn = shared.lease.register_connection().unwrap();
+        let slot = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let task = serve_connection(Arc::clone(&shared), conn, server, slot);
+        shared.tasks.spawn(task);
+        client
+    }
+
+    fn get(proxy: &ReverseProxy) -> String {
+        format!(
+            "GET /open/b HTTP/1.1\r\nhost: {}\r\n\r\n",
+            proxy.local_addr()
+        )
+    }
+
+    async fn read_head(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(io.read_u8().await.unwrap());
+        }
+        head
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..5_000 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    /// The grace is for the `403` alone. Here an early response to the first
+    /// request is still in the write buffer when a pipelined one ends the session.
+    #[tokio::test]
+    async fn the_flush_grace_never_delivers_an_earlier_response() {
+        const FILLER: usize = 96 * KIB;
+        const UPLOAD: usize = 64 * KIB;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(listener.local_addr().unwrap(), 1).await;
+        let upstream = tokio::spawn(async move {
+            let (mut tcp, _): (TcpStream, _) = listener.accept().await.unwrap();
+            read_head(&mut tcp).await;
+            let head = format!(
+                "HTTP/1.1 204 No Content\r\nx-filler: {}\r\n\r\n",
+                "S".repeat(FILLER)
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await
+        });
+
+        let mut client = connect(&proxy, 4 * KIB).await;
+        let head = format!(
+            "POST /open/a HTTP/1.1\r\nhost: {}\r\ncontent-length: {UPLOAD}\r\n\r\n",
+            proxy.local_addr()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&[b'.'; UPLOAD - 1]).await.unwrap();
+        // The response has begun, and the client stops reading it.
+        assert_eq!(client.read_u8().await.unwrap(), b'H');
+        client
+            .write_all(format!(".{}", get(&proxy)).as_bytes())
+            .await
+            .unwrap();
+        until("hard stop", || proxy.lease().is_revoked()).await;
+
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest).await;
+        // Only what the socket already held may arrive.
+        assert!(rest.len() <= 4 * KIB, "{} bytes delivered", rest.len());
+        assert_eq!(
+            proxy.lease().revocation_reason(),
+            Some(RevocationReason::BudgetHardStop)
+        );
+        until("connection closes", || {
+            proxy.lease().active_connections() == 0
+        })
+        .await;
+        proxy.shutdown().await.unwrap();
+        let _ = upstream.await.unwrap();
+    }
+
+    /// Body chunks are as unflushed as a head is.
+    #[tokio::test]
+    async fn relayed_bytes_count_as_unflushed_until_the_socket_has_them() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(listener.local_addr().unwrap(), 2).await;
+        let send_body = Arc::new(tokio::sync::Notify::new());
+        let body_due = Arc::clone(&send_body);
+        tokio::spawn(async move {
+            let (mut tcp, _): (TcpStream, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                read_head(&mut tcp).await;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", 32 * KIB);
+                tcp.write_all(head.as_bytes()).await.unwrap();
+                body_due.notified().await;
+                tcp.write_all(&[b'S'; 32 * KIB]).await.unwrap();
+            }
+        });
+        let (mut client, server) = duplex(4 * KIB);
+        let conn = proxy.shared.lease.register_connection().unwrap();
+        let unflushed = conn.unflushed().clone();
+        let slot = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let task = serve_connection(Arc::clone(&proxy.shared), conn, server, slot);
+        proxy.shared.tasks.spawn(task);
+
+        for _ in 0..2 {
+            client.write_all(get(&proxy).as_bytes()).await.unwrap();
+            read_head(&mut client).await;
+            until("the head is flushed", || !unflushed.is_set()).await;
+            // The body does not fit the socket.
+            send_body.notify_one();
+            until("the body is stuck", || unflushed.is_set()).await;
+            client.read_exact(&mut [0; 32 * KIB]).await.unwrap();
+            until("the response is flushed", || !unflushed.is_set()).await;
+        }
+
+        // With nothing left over, the same connection still gets its diagnostic.
+        client.write_all(get(&proxy).as_bytes()).await.unwrap();
+        let blocked = String::from_utf8(read_head(&mut client).await).unwrap();
+        assert!(proxy.lease().is_revoked());
+        assert!(blocked.contains("x-bulkhead-event-id"), "{blocked}");
+        proxy.shutdown().await.unwrap();
+    }
+
+    /// A client that never reads its `403` cannot hold the connection open.
+    #[tokio::test]
+    async fn the_flush_grace_ends_even_if_the_client_reads_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = start(listener.local_addr().unwrap(), 1).await;
+        tokio::spawn(async move {
+            let (mut tcp, _): (TcpStream, _) = listener.accept().await.unwrap();
+            read_head(&mut tcp).await;
+            tcp.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        // Smaller than the head of any `403`.
+        let mut client = connect(&proxy, 64).await;
+        client.write_all(get(&proxy).as_bytes()).await.unwrap();
+        read_head(&mut client).await;
+        client.write_all(get(&proxy).as_bytes()).await.unwrap();
+        until("hard stop", || proxy.lease().is_revoked()).await;
+        until("connection closes", || {
+            proxy.lease().active_connections() == 0
+        })
+        .await;
+        let mut partial = Vec::new();
+        let _ = client.read_to_end(&mut partial).await;
+        assert!(partial.len() <= 64, "the 403 was cut off, not flushed");
+        proxy.shutdown().await.unwrap();
     }
 }

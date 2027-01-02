@@ -27,6 +27,7 @@ use super::canonical::{
 };
 use super::record::RequestRecord;
 use super::respond::{Block, remaining};
+use crate::canary::CanaryHit;
 use crate::lease::ConnectionLease;
 use crate::upstream::UpstreamError;
 use crate::usage::{OpenAiRequestMeta, OpenAiStreamUsagePolicy, maybe_inject_openai_stream_usage};
@@ -210,6 +211,10 @@ impl Exchange<'_> {
         mut preflight: Preflight,
     ) -> Response<ProxyBody> {
         let shared = self.shared;
+        if let Err(hit) = self.inject_stream_usage(&mut preflight) {
+            let tripwire = placeholder_tripwire(&hit.slot, "the request body");
+            return self.contain(record, tripwire, None).await;
+        }
         let class = self.canonical.meta.traffic_class;
         let declared_len = self.canonical.meta.content_length;
         let outcome = shared.budgets.check_and_reserve(&BudgetCheckRequest {
@@ -273,7 +278,6 @@ impl Exchange<'_> {
             },
             None => None,
         };
-        self.inject_stream_usage(&mut preflight);
 
         let Ok(uri) = upstream_uri(&self.canonical.meta.path, &self.parts.uri) else {
             let refunded = reservation.refund_on_transport_error();
@@ -358,6 +362,7 @@ impl Exchange<'_> {
             record,
             tee,
             (target.origin.clone(), sender),
+            self.conn.unflushed().clone(),
         );
         let mut relayed = Response::new(ProxyBody::Metered(Box::new(metered)));
         *relayed.status_mut() = head.status;
@@ -472,15 +477,19 @@ impl Exchange<'_> {
         Ok(permit.ok())
     }
 
-    fn inject_stream_usage(&self, preflight: &mut Preflight) {
+    /// Opts the upstream into reporting stream usage, where the route asks for it.
+    ///
+    /// Re-serializing decodes JSON string escapes, so the pre-flight scan says
+    /// nothing about the rewritten body and it is scanned again.
+    fn inject_stream_usage(&self, preflight: &mut Preflight) -> Result<(), CanaryHit> {
         let Some(route) = self.canonical.route else {
-            return;
+            return Ok(());
         };
         if !route.inject_openai_stream_usage {
-            return;
+            return Ok(());
         }
         let Some(body) = preflight.complete_body() else {
-            return;
+            return Ok(());
         };
         let accounting = &self.shared.policy.config().accounting;
         let policy = OpenAiStreamUsagePolicy {
@@ -496,14 +505,18 @@ impl Exchange<'_> {
             .map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
             .collect::<Option<Vec<_>>>()
         else {
-            return;
+            return Ok(());
         };
         let meta = OpenAiRequestMeta::from_headers(headers);
         if let Some(rewritten) =
             maybe_inject_openai_stream_usage(policy, route.usage_format, &meta, body)
         {
+            if let Some(hit) = self.shared.matcher.find(&rewritten) {
+                return Err(hit);
+            }
             preflight.replace(rewritten);
         }
+        Ok(())
     }
 
     // -- Terminal responses -------------------------------------------------
