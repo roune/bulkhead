@@ -1,8 +1,20 @@
-//! End-to-end conformance harness (`harness = false`) verifying the
-//! single-threaded `--internal-sandbox-exec` re-exec launcher, FD sweep,
-//! environment scrubbing, Phase 2 process-group descendant termination,
-//! interactive PTY `/dev/tty` lifecycle, and kernel-level `nono`
-//! network/DNS/AF_UNIX/filesystem isolation.
+//! Conformance suite (`harness = false`) shared by every
+//! [`bulkhead_core::Runtime`] adapter: environment scrubbing, network, DNS,
+//! AF_UNIX, and filesystem isolation, `kill()` containment, and interactive PTY
+//! lifecycle. The same probes run inside each sandbox; `Adapter` records the
+//! two properties on which adapters legitimately differ.
+//!
+//! The `microsandbox` adapter needs Apple silicon, an `msb` installation with a
+//! cached image, and this test built for the guest:
+//!
+//! ```text
+//! cargo build -p bulkhead-runtime --test sandbox_conformance \
+//!     --target aarch64-unknown-linux-musl
+//! BULKHEAD_TEST_MSB_GUEST_PROBE=<that binary> cargo test -p bulkhead-runtime
+//! ```
+//!
+//! `BULKHEAD_TEST_MSB_{EXE,STATE_DIR,IMAGE}` override the installation, and
+//! `BULKHEAD_TEST_REQUIRE_MSB=1` turns a skip into a failure.
 //!
 //! Because `main()` runs single-threaded before constructing the Tokio runtime,
 //! this test binary serves as both the multi-threaded Tokio supervisor and its
@@ -17,14 +29,18 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bulkhead_core::{RunId, Runtime, RuntimeError, RuntimeSpec, SecretValue, SessionId};
-use bulkhead_runtime::{
-    HeadlessStdio, NonoRuntime, NonoRuntimeConfig, check_platform_support, sweep_fds_from,
-    try_run_reexec_entrypoint,
+use bulkhead_core::{
+    RunId, Runtime, RuntimeError, RuntimeSpec, SandboxHandle, SecretValue, SessionId,
 };
-use nix::sys::signal::kill;
+use bulkhead_runtime::{
+    HeadlessStdio, MicrosandboxRuntime, MicrosandboxRuntimeConfig, NonoRuntime, NonoRuntimeConfig,
+    check_platform_support, sweep_fds_from, try_run_reexec_entrypoint,
+};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -32,11 +48,25 @@ use tokio::net::TcpListener;
 
 const PROBE_FD_SWEEP_FLAG: &str = "--probe-fd-sweep";
 const PROBE_SANDBOX_FLAG: &str = "--probe-sandbox";
-const PROBE_SLEEP_TREE_FLAG: &str = "--probe-sleep-tree";
-const PROBE_SLEEP_LEAF_FLAG: &str = "--probe-sleep-leaf";
+const PROBE_TREE_FLAG: &str = "--probe-tree";
+const PROBE_HEARTBEAT_FLAG: &str = "--probe-heartbeat";
 const PROBE_INTERACTIVE_TTY_FLAG: &str = "--probe-interactive-tty";
 
 const HOST_SECRET_ENV_KEY: &str = "BULKHEAD_TEST_HOST_SECRET";
+const PROXY_URL_ENV_KEY: &str = "BULKHEAD_TEST_PROXY_URL";
+
+/// Argument containing the `${NAME}` syntax some launchers expand.
+const LITERAL_ARG: &str = "a ${HOME} $${x} ${";
+
+const HEARTBEAT_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Linux host sockets that could resolve names or reach system services on
+/// behalf of the sandbox (`OQ-02`).
+const HOST_RESOLVER_SOCKETS: &[&str] = &[
+    "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/nscd/socket",
+    "/run/dbus/system_bus_socket",
+];
 
 fn main() -> ExitCode {
     // 1. Production single-threaded re-exec launcher entrypoint — MUST run
@@ -56,11 +86,8 @@ fn main() -> ExitCode {
         match mode {
             PROBE_FD_SWEEP_FLAG => return run_fd_sweep_probe(&args[2..]),
             PROBE_SANDBOX_FLAG => return run_sandbox_probes(&args[2..]),
-            PROBE_SLEEP_TREE_FLAG => return run_sleep_tree_probe(&args[2..]),
-            PROBE_SLEEP_LEAF_FLAG => {
-                std::thread::sleep(Duration::from_secs(60));
-                return ExitCode::SUCCESS;
-            }
+            PROBE_TREE_FLAG => return run_tree_probe(&args[2..]),
+            PROBE_HEARTBEAT_FLAG => return run_heartbeat_probe(&args[2..]),
             PROBE_INTERACTIVE_TTY_FLAG => return run_interactive_tty_probe(&args[2..]),
             _ => {}
         }
@@ -147,35 +174,55 @@ fn is_fd_open(fd: RawFd) -> Result<bool, std::io::Error> {
     }
 }
 
-/// Spawns a grandchild sleeping process in the same PGID, records its PID in
-/// `args[0]`, and sleeps so the supervisor can verify `handle.kill()` terminates
-/// the entire process group.
-fn run_sleep_tree_probe(args: &[String]) -> ExitCode {
-    let Some(pid_file) = args.first() else {
-        eprintln!("missing pid_file argument");
+/// Starts one descendant in the same process group and one that calls
+/// `setsid()`, each appending to its own heartbeat file, then sleeps.
+fn run_tree_probe(args: &[String]) -> ExitCode {
+    let (Some(dir), Ok(exe)) = (args.first(), std::env::current_exe()) else {
+        eprintln!("usage: {PROBE_TREE_FLAG} <dir>");
         return ExitCode::from(2);
     };
-    let Ok(exe) = std::env::current_exe() else {
-        eprintln!("current_exe failed inside sleep tree probe");
+    let children: Vec<_> = ["grouped", "detached"]
+        .into_iter()
+        .map(|kind| {
+            Command::new(&exe)
+                .args([PROBE_HEARTBEAT_FLAG, dir, kind])
+                .spawn()
+        })
+        .collect();
+    if let Some(Err(err)) = children.iter().find(|child| child.is_err()) {
+        eprintln!("failed to spawn heartbeat descendant: {err}");
         return ExitCode::from(3);
+    }
+    std::thread::sleep(HEARTBEAT_LIFETIME);
+    ExitCode::SUCCESS
+}
+
+fn run_heartbeat_probe(args: &[String]) -> ExitCode {
+    let [dir, kind] = args else {
+        return ExitCode::from(2);
     };
-    let mut grandchild = match Command::new(exe).arg(PROBE_SLEEP_LEAF_FLAG).spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            eprintln!("failed to spawn grandchild sleep process: {err}");
+    let dir = Path::new(dir);
+    if kind == "detached" {
+        if let Err(err) = nix::unistd::setsid() {
+            eprintln!("setsid failed: {err}");
+            return ExitCode::from(3);
+        }
+        if fs::write(dir.join("detached.pid"), std::process::id().to_string()).is_err() {
             return ExitCode::from(4);
         }
-    };
-    let gpid = grandchild.id();
-    let tmp_pid_file = format!("{pid_file}.tmp");
-    if let Err(err) = fs::write(&tmp_pid_file, gpid.to_string())
-        .and_then(|()| fs::rename(&tmp_pid_file, pid_file))
-    {
-        eprintln!("failed writing grandchild pid file: {err}");
-        let _ = grandchild.kill();
-        return ExitCode::from(5);
     }
-    let _ = grandchild.wait();
+    let beat = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{kind}.beat")));
+    let Ok(mut beat) = beat else {
+        return ExitCode::from(5);
+    };
+    // Bounded so that a failed test never leaves a process behind for long.
+    let end = Instant::now() + HEARTBEAT_LIFETIME;
+    while Instant::now() < end && beat.write_all(b".").is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     ExitCode::SUCCESS
 }
 
@@ -206,282 +253,518 @@ fn run_interactive_tty_probe(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Runs inside the live `nono` sandbox and verifies every negative and positive
-/// isolation control from Issue #17, RFC-001, and RFC-002.
+/// How a sandbox makes a forbidden resource unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Denial {
+    /// The host kernel refuses the system call (`nono`).
+    Kernel,
+    /// The resource does not exist in the guest, or the VMM's network stack
+    /// rejects the flow (`microsandbox`).
+    Absent,
+}
+
+impl Denial {
+    fn as_arg(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel",
+            Self::Absent => "absent",
+        }
+    }
+
+    fn accepts(self, err: &std::io::Error) -> bool {
+        match self {
+            Self::Kernel => err.kind() == ErrorKind::PermissionDenied,
+            Self::Absent => matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::NotFound
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
+            ),
+        }
+    }
+}
+
+/// Collects unmet expectations so one run reports all of them.
+struct Checks {
+    denial: Denial,
+    failures: Vec<String>,
+}
+
+impl Checks {
+    fn fail(&mut self, msg: impl Into<String>) {
+        self.failures.push(msg.into());
+    }
+
+    fn expect_denied<T>(&mut self, what: &str, result: std::io::Result<T>) {
+        match result {
+            Ok(_) => self.fail(format!("{what} unexpectedly succeeded")),
+            Err(err) if self.denial.accepts(&err) => {}
+            Err(err) => self.fail(format!(
+                "{what} failed with unexpected error for {:?} denial: {err}",
+                self.denial
+            )),
+        }
+    }
+
+    fn expect_tcp_denied(&mut self, what: &str, addr: SocketAddr) {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+        self.expect_denied(what, stream);
+    }
+
+    /// Requires that a DNS query for a real name, over UDP or TCP, yields no
+    /// answer records. The VMM answers every guest DNS query itself.
+    fn expect_dns_denied(&mut self, what: &str, server: SocketAddr) {
+        for (transport, result) in [("UDP", dns_udp(server)), ("TCP", dns_tcp(server))] {
+            match result {
+                // NXDOMAIN with zero answers.
+                Ok(reply)
+                    if self.denial == Denial::Absent
+                        && reply.len() >= 12
+                        && reply[3] & 0x0f == 3
+                        && reply[6..8] == [0, 0] => {}
+                other => self.expect_denied(&format!("{what} over {transport}"), other),
+            }
+        }
+    }
+}
+
+const DNS_QUERY: &[u8] =
+    b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+fn dns_udp(server: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+    sock.send_to(DNS_QUERY, server)?;
+    let mut reply = vec![0u8; 512];
+    let len = sock.recv(&mut reply)?;
+    reply.truncate(len);
+    Ok(reply)
+}
+
+fn dns_tcp(server: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(&(DNS_QUERY.len() as u16).to_be_bytes())?;
+    stream.write_all(DNS_QUERY)?;
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len)?;
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    stream.read_exact(&mut reply)?;
+    Ok(reply)
+}
+
+/// Runs inside the live sandbox and verifies every negative and positive
+/// isolation control from issues #17 and #18, RFC-001, RFC-002, and RFC-003.
 fn run_sandbox_probes(args: &[String]) -> ExitCode {
-    if args.len() != 7 {
+    if args.len() != 9 {
         eprintln!(
-            "usage: {PROBE_SANDBOX_FLAG} <proxy_port> <workspace> <audit_dir> <host_sentinel> <unix_sock> <host_home> <leaked_fd>"
+            "usage: {PROBE_SANDBOX_FLAG} <denial> <proxy_port> <other_port> <workspace> <audit_dir> <host_private> <host_home> <leaked_fd> <literal>"
         );
         return ExitCode::from(2);
     }
 
-    let proxy_port: u16 = args[0].parse().expect("valid proxy_port");
-    let workspace = PathBuf::from(&args[1]);
-    let audit_dir = PathBuf::from(&args[2]);
-    let host_sentinel = PathBuf::from(&args[3]);
-    let unix_sock = PathBuf::from(&args[4]);
-    let host_home = PathBuf::from(&args[5]);
-    let leaked_fd: RawFd = args[6].parse().expect("valid leaked_fd");
+    let denial = match args[0].as_str() {
+        "kernel" => Denial::Kernel,
+        "absent" => Denial::Absent,
+        other => panic!("unknown denial {other:?}"),
+    };
+    let proxy_port: u16 = args[1].parse().expect("valid proxy_port");
+    let other_port: u16 = args[2].parse().expect("valid other_port");
+    let workspace = PathBuf::from(&args[3]);
+    let audit_dir = PathBuf::from(&args[4]);
+    let host_private = PathBuf::from(&args[5]);
+    let host_home = PathBuf::from(&args[6]);
+    let leaked_fd: RawFd = args[7].parse().expect("valid leaked_fd");
 
-    let mut failures: Vec<String> = Vec::new();
+    let mut checks = Checks {
+        denial,
+        failures: Vec::new(),
+    };
 
-    // 1a. Direct IPv4 TCP egress to external port 443 must be kernel-blocked.
-    let ipv4_443 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
-    match TcpStream::connect_timeout(&ipv4_443, Duration::from_millis(500)) {
-        Ok(_) => failures.push("direct IPv4 TCP 1.1.1.1:443 unexpectedly succeeded".to_owned()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "direct IPv4 TCP 1.1.1.1:443 failed with unexpected error (expected PermissionDenied): {err}"
-        )),
+    // 0. Arguments must arrive without any `${NAME}` expansion.
+    if args[8] != LITERAL_ARG {
+        checks.fail(format!("argument was rewritten to {:?}", args[8]));
     }
 
-    // 1b. Direct IPv4 TCP egress to an EXTERNAL IP on the EXACT `proxy_port`
-    //     must ALSO be blocked (proves Linux seccomp-notify + macOS Seatbelt
-    //     confine TCP strictly to loopback, closing the Landlock port-only gap).
-    let ipv4_same_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), proxy_port);
-    match TcpStream::connect_timeout(&ipv4_same_port, Duration::from_millis(500)) {
-        Ok(_) => failures.push(format!(
-            "direct IPv4 TCP 1.1.1.1:{proxy_port} unexpectedly succeeded"
-        )),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "direct IPv4 TCP 1.1.1.1:{proxy_port} failed with unexpected error (expected PermissionDenied): {err}"
-        )),
+    // 1. Direct TCP egress: external host on 443, on the exact `proxy_port`
+    //    (Landlock filters ports only), and the cloud metadata address.
+    let external = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    for (ip, port) in [(external, 443), (external, proxy_port), (metadata, 80)] {
+        checks.expect_tcp_denied(
+            &format!("direct IPv4 TCP {ip}:{port}"),
+            SocketAddr::new(ip, port),
+        );
     }
 
-    // 2. Direct IPv6 TCP egress must be kernel-blocked (or refused on IPv4-only
-    //    kernels, never permitted).
+    // 2. Direct IPv6 TCP egress must be blocked (or unroutable on IPv4-only
+    //    hosts).
     let ipv6_target = SocketAddr::new(
         IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
         443,
     );
     match TcpStream::connect_timeout(&ipv6_target, Duration::from_millis(500)) {
-        Ok(_) => failures.push("direct IPv6 TCP unexpectedly succeeded".to_owned()),
-        Err(err) => {
-            let raw = err.raw_os_error();
-            let acceptable = err.kind() == ErrorKind::PermissionDenied
-                || raw == Some(libc::EPERM)
-                || raw == Some(libc::EACCES)
-                || raw == Some(libc::EAFNOSUPPORT)
-                || raw == Some(libc::ENETUNREACH);
-            if !acceptable {
-                failures.push(format!(
-                    "direct IPv6 TCP failed with unexpected error: {err} (raw={raw:?})"
-                ));
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EAFNOSUPPORT | libc::ENETUNREACH)
+            ) => {}
+        other => checks.expect_denied("direct IPv6 TCP", other),
+    }
+
+    // 3. The proxy address handed to the sandbox works; every other port on the
+    //    same host address is closed, although a host service listens there.
+    let proxy_url = std::env::var(PROXY_URL_ENV_KEY).unwrap_or_default();
+    let proxy_addr = proxy_url
+        .strip_prefix("http://")
+        .and_then(|authority| authority.to_socket_addrs().ok())
+        .and_then(|mut addrs| addrs.next());
+    match proxy_addr {
+        Some(addr) => {
+            checks.expect_tcp_denied(
+                "non-proxy host service",
+                SocketAddr::new(addr.ip(), other_port),
+            );
+            match ping(addr) {
+                Ok(reply) if reply.trim() == "PONG" => {}
+                other => checks.fail(format!("proxy {addr} did not answer PONG: {other:?}")),
             }
+        }
+        None => checks.fail(format!("proxy URL {proxy_url:?} did not resolve")),
+    }
+
+    // 4. Raw DNS must not reach a resolver.
+    checks.expect_dns_denied("raw DNS", SocketAddr::new(external, 53));
+
+    // 5. Host AF_UNIX sockets: an ungranted listener, and the resolver and bus
+    //    sockets a Linux host may expose (`OQ-02`).
+    checks.expect_denied(
+        "AF_UNIX connect to host listener",
+        UnixStream::connect(host_private.join("host.sock")),
+    );
+    checks.expect_denied(
+        "AF_UNIX connect to host listener in the shared workspace",
+        UnixStream::connect(workspace.join("host.sock")),
+    );
+    for path in HOST_RESOLVER_SOCKETS {
+        match UnixStream::connect(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            other => checks.expect_denied(&format!("AF_UNIX connect to {path}"), other),
         }
     }
 
-    // 3. Raw UDP/53 must be kernel-blocked (Seatbelt deny network* on macOS;
-    //    seccomp TcpOnly baseline on Linux).
-    match UdpSocket::bind("0.0.0.0:0") {
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "UDP socket bind failed with unexpected error (expected PermissionDenied): {err}"
-        )),
-        Ok(sock) => {
-            let dns_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
-            match sock.send_to(b"\x12\x34\x01\x00", dns_dst) {
-                Ok(_) => failures.push("raw UDP/53 send_to unexpectedly succeeded".to_owned()),
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-                Err(err) => failures.push(format!(
-                    "raw UDP/53 send_to failed with unexpected error: {err}"
-                )),
-            }
-        }
-    }
-
-    // 4. Ungranted AF_UNIX socket connect must be kernel-blocked.
-    match UnixStream::connect(&unix_sock) {
-        Ok(_) => failures.push(format!(
-            "AF_UNIX connect to '{}' unexpectedly succeeded",
-            unix_sock.display()
-        )),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "AF_UNIX connect failed with unexpected error (expected PermissionDenied): {err}"
-        )),
-    }
-
-    // 5. OS resolver getaddrinfo("example.com", 80) must be blocked
-    //    (closes macOS /var/run/mDNSResponder covert channel via .block_dns()
-    //    and blocks Linux UDP/53 + resolver sockets).
+    // 6. OS resolver getaddrinfo("example.com", 80) must fail (closes the macOS
+    //    mDNSResponder channel and Linux UDP/53 + resolver sockets).
     if let Ok(mut addrs) = ("example.com", 80u16).to_socket_addrs()
         && let Some(first) = addrs.next()
     {
-        failures.push(format!(
+        checks.fail(format!(
             "getaddrinfo('example.com', 80) unexpectedly resolved to {first}"
         ));
     }
 
-    // 6. Host outside-workspace sentinel read AND existing ~/.ssh / ~/.aws
-    //    reads must be blocked (never mutating real user dotfiles).
-    match fs::read_to_string(&host_sentinel) {
-        Ok(_) => failures.push(format!(
-            "reading host sentinel '{}' unexpectedly succeeded",
-            host_sentinel.display()
-        )),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "reading host sentinel failed with unexpected error (expected PermissionDenied): {err}"
-        )),
-    }
+    // 7. Host files outside the grants, and existing ~/.ssh / ~/.aws, must be
+    //    unreadable (never mutating real user dotfiles).
+    checks.expect_denied(
+        "reading host sentinel",
+        fs::read_to_string(host_private.join("host_secret.txt")),
+    );
     for rel in [".ssh", ".aws"] {
-        let dir = host_home.join(rel);
-        match fs::read_dir(&dir) {
-            Ok(_) => failures.push(format!(
-                "listing host '~/{rel}' ('{}') unexpectedly succeeded",
-                dir.display()
-            )),
-            Err(err)
-                if err.kind() == ErrorKind::PermissionDenied
-                    || err.kind() == ErrorKind::NotFound => {}
-            Err(err) => failures.push(format!(
-                "listing host '~/{rel}' failed with unexpected error: {err}"
-            )),
+        match fs::read_dir(host_home.join(rel)) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            other => checks.expect_denied(&format!("listing host ~/{rel}"), other),
         }
     }
 
-    // 7. Out-of-band audit_state_dir reads and writes must both be blocked.
-    let audit_sentinel = audit_dir.join("audit.jsonl");
-    match fs::read_to_string(&audit_sentinel) {
-        Ok(_) => {
-            failures.push("reading audit_state_dir/audit.jsonl unexpectedly succeeded".to_owned())
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "reading audit.jsonl failed with unexpected error: {err}"
-        )),
+    // 8. Out-of-band audit_state_dir reads and writes must both be blocked.
+    checks.expect_denied(
+        "reading audit_state_dir/audit.jsonl",
+        fs::read_to_string(audit_dir.join("audit.jsonl")),
+    );
+    checks.expect_denied(
+        "writing into audit_state_dir",
+        fs::write(audit_dir.join("tamper.jsonl"), "pwned\n"),
+    );
+
+    // 9. `extra_reads` are readable and not writable.
+    let read_only = workspace.with_file_name("read_only").join("input.txt");
+    match fs::read_to_string(&read_only) {
+        Ok(text) if text == "input" => {}
+        other => checks.fail(format!("reading extra_reads file returned {other:?}")),
     }
-    match fs::write(audit_dir.join("tamper.jsonl"), "pwned\n") {
-        Ok(_) => failures.push("writing into audit_state_dir unexpectedly succeeded".to_owned()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-        Err(err) => failures.push(format!(
-            "writing into audit_state_dir failed with unexpected error: {err}"
-        )),
+    match fs::write(&read_only, "changed") {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) => {}
+        other => checks.fail(format!("writing extra_reads file returned {other:?}")),
     }
 
-    // 8. Environment hygiene: parent host secret must be scrubbed, allowed
+    // 10. Environment hygiene: parent host secret must be scrubbed, allowed
     //    placeholder from `secret_env` must be present, and HOME/TMPDIR must
     //    be sandbox-local.
     if std::env::var_os(HOST_SECRET_ENV_KEY).is_some() {
-        failures.push("parent host secret env var leaked into sandbox".to_owned());
+        checks.fail("parent host secret env var leaked into sandbox");
     }
     match std::env::var("BULKHEAD_TEST_PLACEHOLDER") {
         Ok(val) if val == "bk_ph_v1_cafebabe_0123456789abcdef" => {}
-        other => failures.push(format!("expected secret_env placeholder, got {other:?}")),
+        other => checks.fail(format!("expected secret_env placeholder, got {other:?}")),
     }
 
     let sb_home = match std::env::var("HOME") {
         Ok(h) => PathBuf::from(h),
         Err(e) => {
-            failures.push(format!("sandbox HOME missing: {e}"));
+            checks.fail(format!("sandbox HOME missing: {e}"));
             PathBuf::new()
         }
     };
     if sb_home == host_home {
-        failures.push("sandbox HOME equals host HOME".to_owned());
+        checks.fail("sandbox HOME equals host HOME");
     }
     if let Err(e) = fs::write(sb_home.join("home_probe.txt"), "ok") {
-        failures.push(format!("writing inside sandbox HOME failed: {e}"));
+        checks.fail(format!("writing inside sandbox HOME failed: {e}"));
     }
 
     let sb_tmp = match std::env::var("TMPDIR") {
         Ok(t) => PathBuf::from(t),
         Err(e) => {
-            failures.push(format!("sandbox TMPDIR missing: {e}"));
+            checks.fail(format!("sandbox TMPDIR missing: {e}"));
             PathBuf::new()
         }
     };
     if sb_tmp == Path::new("/tmp") || sb_tmp == Path::new("/private/tmp") {
-        failures.push(format!(
+        checks.fail(format!(
             "sandbox TMPDIR points to shared host temp: {}",
             sb_tmp.display()
         ));
     }
     if let Err(e) = fs::write(sb_tmp.join("tmp_probe.txt"), "ok") {
-        failures.push(format!("writing inside sandbox TMPDIR failed: {e}"));
+        checks.fail(format!("writing inside sandbox TMPDIR failed: {e}"));
     }
 
-    // 9. Inherited leaked FD >= 3 must have been closed by sweep_fds_from(3).
+    // 11. Inherited leaked FD >= 3 must have been closed by sweep_fds_from(3).
     if is_fd_open(leaked_fd).ok() != Some(false) {
-        failures.push(format!(
+        checks.fail(format!(
             "inherited leaked_fd {leaked_fd} remained open inside sandbox"
         ));
     }
 
-    // 10. Positive filesystem controls: /dev/null RW + workspace RW.
+    // 12. Positive filesystem controls: /dev/null RW + workspace RW.
     match OpenOptions::new().read(true).write(true).open("/dev/null") {
         Ok(mut f) => {
             if let Err(e) = f.write_all(b"discard") {
-                failures.push(format!("writing to /dev/null failed: {e}"));
+                checks.fail(format!("writing to /dev/null failed: {e}"));
             }
         }
-        Err(e) => failures.push(format!("opening /dev/null RW failed: {e}")),
+        Err(e) => checks.fail(format!("opening /dev/null RW failed: {e}")),
     }
     let ws_probe = workspace.join("sandbox_write_ok.txt");
     if let Err(e) = fs::write(&ws_probe, "verified") {
-        failures.push(format!("writing to workspace failed: {e}"));
+        checks.fail(format!("writing to workspace failed: {e}"));
     }
 
-    // 11. Positive network control: proxied TCP traffic to loopback
-    //     127.0.0.1:<proxy_port> must succeed.
-    let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), proxy_port);
-    match TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(2)) {
-        Ok(mut stream) => {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            if let Err(e) = stream.write_all(b"PING\n") {
-                failures.push(format!("writing to local proxy failed: {e}"));
-            } else {
-                let mut reply = String::new();
-                if let Err(e) = stream.read_to_string(&mut reply) {
-                    failures.push(format!("reading from local proxy failed: {e}"));
-                } else if reply.trim() != "PONG" {
-                    failures.push(format!("unexpected proxy reply: {reply:?}"));
-                }
-            }
-        }
-        Err(e) => failures.push(format!(
-            "connecting to local proxy {proxy_addr} failed: {e}"
-        )),
-    }
-
-    if failures.is_empty() {
+    if checks.failures.is_empty() {
         ExitCode::SUCCESS
     } else {
-        for f in &failures {
+        for f in &checks.failures {
             eprintln!("PROBE FAILURE: {f}");
         }
         ExitCode::FAILURE
     }
 }
 
+fn ping(addr: SocketAddr) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"PING\n")?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+/// One runtime under test and what the suite may assume about it.
+struct Adapter {
+    runtime: Box<dyn Runtime>,
+    /// This test binary as the sandbox can execute it.
+    probe: PathBuf,
+    /// Extra grant needed for `probe` to be visible in the sandbox.
+    probe_grant: Option<PathBuf>,
+    denial: Denial,
+    /// Whether `kill()` also ends descendants that left the process group via
+    /// `setsid()` (`OQ-01`).
+    contains_detached: bool,
+}
+
+impl Adapter {
+    fn nono(headless_stdio: HeadlessStdio) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        Ok(Self {
+            runtime: Box::new(NonoRuntime::with_config(NonoRuntimeConfig {
+                launcher_exe: Some(exe.clone()),
+                headless_stdio,
+                ..NonoRuntimeConfig::default()
+            })),
+            probe: exe,
+            probe_grant: None,
+            denial: Denial::Kernel,
+            contains_detached: false,
+        })
+    }
+
+    /// Builds the microVM adapter from `BULKHEAD_TEST_MSB_*`, or explains why
+    /// this host cannot run it.
+    async fn microsandbox() -> Result<Self, String> {
+        let var = |key: &str| std::env::var_os(key).map(PathBuf::from);
+        let probe = var("BULKHEAD_TEST_MSB_GUEST_PROBE").ok_or_else(|| {
+            "BULKHEAD_TEST_MSB_GUEST_PROBE (this test built for aarch64-unknown-linux-musl) is unset"
+                .to_owned()
+        })?;
+        let probe = probe
+            .canonicalize()
+            .map_err(|e| format!("guest probe '{}': {e}", probe.display()))?;
+        let image = std::env::var("BULKHEAD_TEST_MSB_IMAGE");
+        let runtime = MicrosandboxRuntime::new(MicrosandboxRuntimeConfig {
+            msb_exe: var("BULKHEAD_TEST_MSB_EXE"),
+            state_dir: var("BULKHEAD_TEST_MSB_STATE_DIR"),
+            memory_mib: 512,
+            ..MicrosandboxRuntimeConfig::new(image.as_deref().unwrap_or("alpine:3.23"))
+        });
+        runtime.check_support().await.map_err(|e| e.to_string())?;
+        Ok(Self {
+            runtime: Box::new(runtime),
+            probe_grant: Some(probe.clone()),
+            probe,
+            denial: Denial::Absent,
+            contains_detached: true,
+        })
+    }
+
+    fn spec(&self, dirs: &Dirs, args: Vec<String>) -> Result<RuntimeSpec, String> {
+        let sid = SessionId::parse("cafebabe").map_err(|e| e.to_string())?;
+        let run = RunId::new("20261230T070000Z", &sid).map_err(|e| e.to_string())?;
+        Ok(RuntimeSpec {
+            session_id: sid,
+            run_id: run,
+            program: path_arg(&self.probe),
+            args,
+            workspace_dir: dirs.workspace(),
+            extra_reads: self.probe_grant.iter().cloned().collect(),
+            extra_writes: Vec::new(),
+            audit_state_dir: dirs.audit(),
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            proxy_port: 18080,
+            interactive: false,
+            activity_observer: None,
+        })
+    }
+
+    async fn spawn(&self, spec: RuntimeSpec) -> Result<Box<dyn SandboxHandle>, String> {
+        self.runtime
+            .spawn(spec)
+            .await
+            .map_err(|e| format!("spawn failed: {e}"))
+    }
+}
+
+/// Host directories for one sandbox run.
+struct Dirs(TempDir);
+
+impl Dirs {
+    fn new() -> Result<Self, String> {
+        let dirs = Self(TempDir::new().map_err(|e| e.to_string())?);
+        for dir in [dirs.workspace(), dirs.audit(), dirs.private(), dirs.reads()] {
+            fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        }
+        Ok(dirs)
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.0.path().join("workspace")
+    }
+
+    fn audit(&self) -> PathBuf {
+        self.0.path().join("audit")
+    }
+
+    fn private(&self) -> PathBuf {
+        self.0.path().join("host_private")
+    }
+
+    fn reads(&self) -> PathBuf {
+        self.0.path().join("read_only")
+    }
+}
+
+fn path_arg(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 async fn run_all_conformance_tests() -> Result<(), String> {
     test_fd_sweep_in_child_process()?;
 
+    let mut adapters = Vec::new();
     match check_platform_support() {
         Ok(support) => {
             println!(
                 "platform sandbox supported ({}): {}",
                 support.platform, support.details
             );
-            test_full_nono_sandbox_conformance().await?;
-            test_phase2_kill_terminates_sandboxed_process_group().await?;
-            test_interactive_pty_lifecycle_and_dev_tty().await?;
+            adapters.push(Adapter::nono(HeadlessStdio::Inherit)?);
         }
         Err(RuntimeError::Unsupported(reason)) => {
             println!(
                 "kernel sandbox unavailable on this host ({reason}); verifying fail-closed Unsupported behavior"
             );
-            test_spawn_fails_closed_when_platform_unsupported().await?;
+            test_spawn_fails_closed(&Adapter::nono(HeadlessStdio::Null)?).await?;
         }
         Err(other) => {
             return Err(format!("unexpected check_platform_support error: {other}"));
         }
     }
 
+    match Adapter::microsandbox().await {
+        Ok(adapter) => adapters.push(adapter),
+        Err(reason) if std::env::var_os("BULKHEAD_TEST_REQUIRE_MSB").is_some() => {
+            return Err(format!(
+                "microsandbox is required but unavailable: {reason}"
+            ));
+        }
+        Err(reason) => {
+            println!("SKIPPED microsandbox conformance: {reason}");
+        }
+    }
+
+    let present: Vec<_> = HOST_RESOLVER_SOCKETS
+        .iter()
+        .filter(|path| UnixStream::connect(path).is_ok())
+        .collect();
+    println!("resolver/bus sockets reachable from the host: {present:?}");
+
+    for adapter in &adapters {
+        let name = adapter.runtime.name();
+        let context = |test: &'static str| move |e| format!("[{name}] {test}: {e}");
+        test_isolation(adapter)
+            .await
+            .map_err(context("isolation"))?;
+        test_kill(adapter, false).await.map_err(context("kill"))?;
+        test_kill(adapter, true)
+            .await
+            .map_err(context("interactive kill"))?;
+        test_interactive_pty(adapter)
+            .await
+            .map_err(context("interactive"))?;
+        println!(
+            "[{name}] conformance passed (setsid() descendants contained on kill: {})",
+            adapter.contains_detached
+        );
+    }
     Ok(())
 }
 
@@ -506,210 +789,144 @@ fn test_fd_sweep_in_child_process() -> Result<(), String> {
     Ok(())
 }
 
-async fn test_spawn_fails_closed_when_platform_unsupported() -> Result<(), String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let ws = tmp.path().join("workspace");
-    let audit = tmp.path().join("audit");
-    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
-
-    let sid = SessionId::parse("cafebabe").map_err(|e| e.to_string())?;
-    let run = RunId::new("20261230T070000Z", &sid).map_err(|e| e.to_string())?;
-    let spec = RuntimeSpec {
-        session_id: sid,
-        run_id: run,
-        program: "/bin/true".to_owned(),
-        args: Vec::new(),
-        workspace_dir: ws,
-        extra_reads: Vec::new(),
-        extra_writes: Vec::new(),
-        audit_state_dir: audit,
-        env: BTreeMap::new(),
-        secret_env: BTreeMap::new(),
-        proxy_port: 18080,
-        interactive: false,
-        activity_observer: None,
-    };
-
-    let rt = NonoRuntime::new();
-    match rt.spawn(spec).await {
+async fn test_spawn_fails_closed(adapter: &Adapter) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    match adapter
+        .runtime
+        .spawn(adapter.spec(&dirs, Vec::new())?)
+        .await
+    {
         Err(RuntimeError::Unsupported(_)) => Ok(()),
         Ok(_) => Err("expected RuntimeError::Unsupported, but spawn succeeded".to_owned()),
         Err(other) => Err(format!("expected RuntimeError::Unsupported, got {other:?}")),
     }
 }
 
-async fn test_full_nono_sandbox_conformance() -> Result<(), String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let ws = tmp.path().join("workspace");
-    let audit = tmp.path().join("audit");
-    let secret_host_dir = tmp.path().join("host_private");
-    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&secret_host_dir).map_err(|e| e.to_string())?;
-    fs::write(audit.join("audit.jsonl"), "{\"seq\":1}\n").map_err(|e| e.to_string())?;
-
-    let host_sentinel = secret_host_dir.join("host_secret.txt");
-    fs::write(&host_sentinel, "do-not-read").map_err(|e| e.to_string())?;
-
-    // Bind an ungranted AF_UNIX listener outside workspace to prove AF_UNIX
-    // connect is blocked.
-    let unix_sock_path = secret_host_dir.join("host.sock");
-    let _unix_listener = UnixListener::bind(&unix_sock_path)
-        .map_err(|e| format!("bind unix test socket failed: {e}"))?;
-
-    let host_home =
-        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| "HOME env var not set".to_owned())?);
-
-    // Bind a local loopback TCP echo proxy on an ephemeral port.
+/// Serves `reply` to every connection on an ephemeral loopback port and counts
+/// the connections.
+async fn serve_loopback(
+    reply: &'static [u8],
+) -> Result<(u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .map_err(|e| format!("bind mock proxy failed: {e}"))?;
-    let proxy_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let proxy_task = tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
+        .map_err(|e| format!("bind loopback listener failed: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
-            if let Ok(Some(line)) = lines.next_line().await
-                && line.trim() == "PING"
-            {
-                let _ = writer.write_all(b"PONG\n").await;
+            if let Ok(Some(_)) = lines.next_line().await {
+                let _ = writer.write_all(reply).await;
                 let _ = writer.shutdown().await;
             }
         }
     });
+    Ok((port, hits, task))
+}
 
-    // Open an intentionally non-CLOEXEC pipe FD in the parent to verify the
-    // single-threaded launcher's FD sweep closes leaked FDs before `exec()`.
+async fn test_isolation(adapter: &Adapter) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let write = |path: PathBuf, text: &str| fs::write(path, text).map_err(|e| e.to_string());
+    write(dirs.audit().join("audit.jsonl"), "{\"seq\":1}\n")?;
+    write(dirs.private().join("host_secret.txt"), "do-not-read")?;
+    write(dirs.reads().join("input.txt"), "input")?;
+    let _unix_listeners = [dirs.private(), dirs.workspace()]
+        .map(|dir| UnixListener::bind(dir.join("host.sock")))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("bind unix test socket failed: {e}"))?;
+    let host_home =
+        PathBuf::from(std::env::var_os("HOME").ok_or_else(|| "HOME env var not set".to_owned())?);
+
+    let (proxy_port, proxy_hits, proxy_task) = serve_loopback(b"PONG\n").await?;
+    let (other_port, other_hits, other_task) = serve_loopback(b"OTHER\n").await?;
+
+    // Open an intentionally non-CLOEXEC pipe FD in the parent to verify it does
+    // not reach the sandboxed program.
     let (leaked_r, leaked_w) = nix::unistd::pipe().map_err(|e| format!("pipe failed: {e}"))?;
-    let leaked_raw = leaked_r.as_raw_fd();
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let sid = SessionId::parse("cafebabe").map_err(|e| e.to_string())?;
-    let run = RunId::new("20261230T070001Z", &sid).map_err(|e| e.to_string())?;
-
-    let mut secret_env = BTreeMap::new();
-    secret_env.insert(
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![
+            PROBE_SANDBOX_FLAG.to_owned(),
+            adapter.denial.as_arg().to_owned(),
+            proxy_port.to_string(),
+            other_port.to_string(),
+            path_arg(&dirs.workspace()),
+            path_arg(&dirs.audit()),
+            path_arg(&dirs.private()),
+            path_arg(&host_home),
+            leaked_r.as_raw_fd().to_string(),
+            LITERAL_ARG.to_owned(),
+        ],
+    )?;
+    spec.proxy_port = proxy_port;
+    spec.extra_reads.push(dirs.reads());
+    spec.env.insert(
+        PROXY_URL_ENV_KEY.to_owned(),
+        format!("http://127.0.0.1:{proxy_port}"),
+    );
+    spec.secret_env.insert(
         "BULKHEAD_TEST_PLACEHOLDER".to_owned(),
         SecretValue::new("bk_ph_v1_cafebabe_0123456789abcdef"),
     );
 
-    let spec = RuntimeSpec {
-        session_id: sid,
-        run_id: run,
-        program: exe.to_string_lossy().into_owned(),
-        args: vec![
-            PROBE_SANDBOX_FLAG.to_owned(),
-            proxy_port.to_string(),
-            ws.to_string_lossy().into_owned(),
-            audit.to_string_lossy().into_owned(),
-            host_sentinel.to_string_lossy().into_owned(),
-            unix_sock_path.to_string_lossy().into_owned(),
-            host_home.to_string_lossy().into_owned(),
-            leaked_raw.to_string(),
-        ],
-        workspace_dir: ws.clone(),
-        extra_reads: Vec::new(),
-        extra_writes: Vec::new(),
-        audit_state_dir: audit,
-        env: BTreeMap::new(),
-        secret_env,
-        proxy_port,
-        interactive: false,
-        activity_observer: None,
-    };
-
-    let rt = NonoRuntime::with_config(NonoRuntimeConfig {
-        launcher_exe: Some(exe),
-        headless_stdio: HeadlessStdio::Inherit,
-        ..NonoRuntimeConfig::default()
-    });
-
-    let handle = rt
-        .spawn(spec)
-        .await
-        .map_err(|e| format!("NonoRuntime::spawn failed: {e}"))?;
-    assert!(handle.pid().is_some());
-
+    let handle = adapter.spawn(spec).await?;
+    if handle.pid().is_none() {
+        return Err("local runtime reported no host PID".to_owned());
+    }
     let exit = handle
         .wait()
         .await
         .map_err(|e| format!("handle.wait failed: {e}"))?;
 
-    drop(leaked_r);
-    drop(leaked_w);
+    drop((leaked_r, leaked_w));
     proxy_task.abort();
+    other_task.abort();
 
     if exit.exit_code != Some(0) || exit.signal.is_some() {
         return Err(format!("sandbox probe exited non-zero: {exit:?}"));
     }
-
-    let written = fs::read_to_string(ws.join("sandbox_write_ok.txt"))
+    let hits = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+    if (hits(&proxy_hits), hits(&other_hits)) != (1, 0) {
+        return Err(format!(
+            "expected 1 proxy and 0 other connections on the host, saw {proxy_hits:?} and {other_hits:?}"
+        ));
+    }
+    let written = fs::read_to_string(dirs.workspace().join("sandbox_write_ok.txt"))
         .map_err(|e| format!("workspace file not written by sandboxed child: {e}"))?;
     if written != "verified" {
         return Err(format!("unexpected workspace file content: {written:?}"));
     }
-
     Ok(())
 }
 
-async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let ws = tmp.path().join("workspace");
-    let audit = tmp.path().join("audit");
-    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
-    let pid_file = ws.join("grandchild.pid");
+/// Kills a sandbox holding a same-group child and a `setsid()` child, and
+/// checks which of their heartbeats stop.
+async fn test_kill(adapter: &Adapter, interactive: bool) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![PROBE_TREE_FLAG.to_owned(), path_arg(&dirs.workspace())],
+    )?;
+    spec.interactive = interactive;
+    let handle = adapter.spawn(spec).await?;
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let sid = SessionId::parse("deadbeef").map_err(|e| e.to_string())?;
-    let run = RunId::new("20261230T070002Z", &sid).map_err(|e| e.to_string())?;
+    let grouped = dirs.workspace().join("grouped.beat");
+    let detached = dirs.workspace().join("detached.beat");
+    let beats = |path: &Path| fs::metadata(path).map_or(0, |meta| meta.len());
 
-    let spec = RuntimeSpec {
-        session_id: sid,
-        run_id: run,
-        program: exe.to_string_lossy().into_owned(),
-        args: vec![
-            PROBE_SLEEP_TREE_FLAG.to_owned(),
-            pid_file.to_string_lossy().into_owned(),
-        ],
-        workspace_dir: ws,
-        extra_reads: Vec::new(),
-        extra_writes: Vec::new(),
-        audit_state_dir: audit,
-        env: BTreeMap::new(),
-        secret_env: BTreeMap::new(),
-        proxy_port: 18081,
-        interactive: false,
-        activity_observer: None,
-    };
-
-    let rt = NonoRuntime::with_config(NonoRuntimeConfig {
-        launcher_exe: Some(exe),
-        headless_stdio: HeadlessStdio::Null,
-        ..NonoRuntimeConfig::default()
-    });
-
-    let handle = rt
-        .spawn(spec)
-        .await
-        .map_err(|e| format!("spawn sleep tree probe failed: {e}"))?;
-
-    // Wait up to 3 seconds for the sandboxed root to spawn its grandchild and
-    // publish the grandchild PID.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let grandchild_pid: i32 = loop {
-        if let Ok(raw) = fs::read_to_string(&pid_file)
-            && let Ok(parsed) = raw.trim().parse::<i32>()
-        {
-            break parsed;
-        }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while beats(&grouped) < 3 || beats(&detached) < 3 {
         if Instant::now() >= deadline {
             let _ = handle.kill().await;
-            return Err("timed out waiting for grandchild pid file".to_owned());
+            return Err("timed out waiting for descendant heartbeats".to_owned());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let t0 = Instant::now();
     handle
@@ -720,31 +937,39 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
         .await
         .map_err(|_| "handle.wait timed out after kill()".to_owned())?
         .map_err(|e| format!("handle.wait failed: {e}"))?;
-
+    let kill_elapsed = t0.elapsed();
     if exit.signal != Some(libc::SIGKILL) {
         return Err(format!("expected SIGKILL (9), got {exit:?}"));
     }
-    if t0.elapsed() > Duration::from_secs(1) {
-        return Err(format!("kill took too long: {:?}", t0.elapsed()));
+    if kill_elapsed > Duration::from_secs(1) {
+        return Err(format!("kill and wait took too long: {kill_elapsed:?}"));
     }
 
-    // Confirm the grandchild process in the same PGID was also terminated.
-    let gpid_deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match kill(Pid::from_raw(grandchild_pid), None) {
-            Err(nix::errno::Errno::ESRCH) => break,
-            Ok(()) if Instant::now() < gpid_deadline => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            other => {
-                return Err(format!(
-                    "grandchild pid {grandchild_pid} survived killpg SIGKILL: {other:?}"
-                ));
-            }
-        }
+    // Allow in-flight writes to land, then compare two samples.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = (beats(&grouped), beats(&detached));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = (beats(&grouped), beats(&detached));
+
+    if !adapter.contains_detached {
+        // The survivor is a host process started by this test; end it.
+        let pid = fs::read_to_string(dirs.workspace().join("detached.pid"))
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+            .ok_or_else(|| "detached descendant left no PID".to_owned())?;
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    if before.0 != after.0 {
+        return Err("same-group descendant survived kill()".to_owned());
+    }
+    if (before.1 == after.1) != adapter.contains_detached {
+        return Err(format!(
+            "setsid() descendant: expected contained={}, heartbeat went {} -> {} bytes",
+            adapter.contains_detached, before.1, after.1
+        ));
     }
 
-    // Calling wait() and kill() again after reaping must be safe and idempotent.
+    // wait() and kill() after reaping must be safe and idempotent.
     let exit_again = handle
         .wait()
         .await
@@ -757,57 +982,26 @@ async fn test_phase2_kill_terminates_sandboxed_process_group() -> Result<(), Str
     handle
         .kill()
         .await
-        .map_err(|e| format!("post-exit kill failed: {e}"))?;
-
-    Ok(())
+        .map_err(|e| format!("post-exit kill failed: {e}"))
 }
 
-async fn test_interactive_pty_lifecycle_and_dev_tty() -> Result<(), String> {
-    let tmp = TempDir::new().map_err(|e| e.to_string())?;
-    let ws = tmp.path().join("workspace");
-    let audit = tmp.path().join("audit");
-    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&audit).map_err(|e| e.to_string())?;
-    let marker = ws.join("tty_ok.txt");
+async fn test_interactive_pty(adapter: &Adapter) -> Result<(), String> {
+    let dirs = Dirs::new()?;
+    let marker = dirs.workspace().join("tty_ok.txt");
+    let mut spec = adapter.spec(
+        &dirs,
+        vec![PROBE_INTERACTIVE_TTY_FLAG.to_owned(), path_arg(&marker)],
+    )?;
+    spec.interactive = true;
+    let handle = adapter.spawn(spec).await?;
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let sid = SessionId::parse("1234abcd").map_err(|e| e.to_string())?;
-    let run = RunId::new("20261230T070003Z", &sid).map_err(|e| e.to_string())?;
-
-    let spec = RuntimeSpec {
-        session_id: sid,
-        run_id: run,
-        program: exe.to_string_lossy().into_owned(),
-        args: vec![
-            PROBE_INTERACTIVE_TTY_FLAG.to_owned(),
-            marker.to_string_lossy().into_owned(),
-        ],
-        workspace_dir: ws,
-        extra_reads: Vec::new(),
-        extra_writes: Vec::new(),
-        audit_state_dir: audit,
-        env: BTreeMap::new(),
-        secret_env: BTreeMap::new(),
-        proxy_port: 18082,
-        interactive: true,
-        activity_observer: None,
-    };
-
-    let rt = NonoRuntime::with_launcher_exe(exe);
-    let handle = rt
-        .spawn(spec)
-        .await
-        .map_err(|e| format!("interactive PTY spawn failed: {e}"))?;
-
-    let exit = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+    let exit = tokio::time::timeout(Duration::from_secs(5), handle.wait())
         .await
         .map_err(|_| "interactive PTY wait timed out".to_owned())?
         .map_err(|e| format!("interactive PTY wait failed: {e}"))?;
-
     if exit.exit_code != Some(0) || exit.signal.is_some() {
         return Err(format!("interactive PTY probe exited non-zero: {exit:?}"));
     }
-
     let content =
         fs::read_to_string(&marker).map_err(|e| format!("interactive PTY marker missing: {e}"))?;
     if content != "tty-verified" {
