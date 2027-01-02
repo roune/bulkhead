@@ -5,7 +5,8 @@
 //! process is reaped. One reaper thread therefore owns reaping. It waits with
 //! `WNOWAIT`, so it can kill what the root left behind while the exited root
 //! still reserves the ID. Other threads signal only under the state lock and
-//! only before the reaper takes over.
+//! only before the reaper takes over. If the group outlives the deadline, the
+//! reaper reports that, but keeps killing and does not reap until it is gone.
 //!
 //! This uses [`std::process::Child`] because `tokio::process::Child` reaps as
 //! soon as it observes the exit.
@@ -31,6 +32,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Bound on the group disappearing after the root has exited.
 const GROUP_EXIT_DEADLINE: Duration = Duration::from_secs(1);
 
+/// Length of one unpaused round of kills after the deadline.
+const SWEEP_BURST: Duration = Duration::from_millis(100);
+
+/// Longest pause between those rounds, so that a process stuck in the kernel
+/// does not keep a core busy for good.
+const MAX_SWEEP_PAUSE: Duration = Duration::from_secs(1);
+
 /// Running root process. Dropping it kills the process group.
 ///
 /// The root must lead its own process group, either from the start or by
@@ -46,6 +54,13 @@ impl RootProcess {
     /// Spawns `command` and the thread that reaps it. Must be called within a
     /// Tokio runtime that has I/O enabled.
     pub(crate) fn spawn(command: &mut Command) -> Result<Self, RuntimeError> {
+        Self::spawn_with_deadline(command, GROUP_EXIT_DEADLINE)
+    }
+
+    fn spawn_with_deadline(
+        command: &mut Command,
+        group_exit_deadline: Duration,
+    ) -> Result<Self, RuntimeError> {
         // If this process inherited an ignored SIGCHLD, the kernel would reap
         // the root by itself and release its ID. Installing Tokio's handler,
         // which stays in place, prevents that.
@@ -60,7 +75,9 @@ impl RootProcess {
             .name("bulkhead-reaper".to_owned())
             .spawn(move || {
                 if let Ok((child, shared)) = child_rx.recv() {
-                    exit_tx.send_replace(Some(shared.reap(child)));
+                    shared.reap(child, group_exit_deadline, |exit| {
+                        exit_tx.send_replace(Some(exit));
+                    });
                 }
             })
             .map_err(|err| {
@@ -118,7 +135,8 @@ impl RootProcess {
     }
 
     /// Waits until the root is reaped and no live member of its process group
-    /// remains. Fails if any member survives. Repeatable and cancel-safe.
+    /// remains. Fails if any member outlives the deadline; the reaper then goes
+    /// on killing them, but the result stays. Repeatable and cancel-safe.
     pub(crate) async fn wait(&self) -> Result<SandboxExit, RuntimeError> {
         let mut exit_rx = self.exit_rx.clone();
         let exit = match exit_rx.wait_for(Option::is_some).await {
@@ -192,13 +210,42 @@ impl Shared {
     }
 
     /// Waits for the root to exit, kills what it left behind, then reaps it.
-    fn reap(&self, mut child: Child) -> Result<SandboxExit, RuntimeError> {
+    /// Calls `publish` exactly once, possibly before reaping.
+    fn reap(
+        &self,
+        mut child: Child,
+        group_exit_deadline: Duration,
+        publish: impl FnOnce(Result<SandboxExit, RuntimeError>),
+    ) {
+        if let Err(err) = self.wait_for_exit() {
+            return publish(Err(err));
+        }
+        *self.lock() = true;
+
+        let deadline = Instant::now() + group_exit_deadline;
+        if !self.sweep(deadline) {
+            publish(Err(self.survivors()));
+            // Reaping now would give up the group ID, and with it the only way
+            // to reach the survivors.
+            let mut pause = POLL_INTERVAL;
+            while !self.sweep(Instant::now() + SWEEP_BURST) {
+                thread::sleep(pause);
+                pause = (pause * 2).min(MAX_SWEEP_PAUSE);
+            }
+            let _ = child.wait();
+            return;
+        }
+        publish(self.reap_swept(&mut child, deadline));
+    }
+
+    /// Waits for the root to exit without reaping it.
+    fn wait_for_exit(&self) -> Result<(), RuntimeError> {
         loop {
             match waitid(
                 WaitId::Pid(self.pid),
                 WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(()),
                 Err(Errno::INTR) => {}
                 Err(err) => {
                     // `ECHILD`: something else in this process reaped the root,
@@ -214,20 +261,20 @@ impl Shared {
                 }
             }
         }
-        *self.lock() = true;
+    }
 
-        let deadline = Instant::now() + GROUP_EXIT_DEADLINE;
-        self.sweep(deadline);
+    /// Reaps the root, then waits until the killed members are gone too.
+    fn reap_swept(
+        &self,
+        child: &mut Child,
+        deadline: Instant,
+    ) -> Result<SandboxExit, RuntimeError> {
         let status = child.wait().map_err(|err| {
             RuntimeError::WaitFailed(format!("reaping sandbox pid {} failed: {err}", self.pid))
         })?;
-
         while group_has_live_members(self.pid) {
             if Instant::now() >= deadline {
-                return Err(RuntimeError::TerminationFailed(format!(
-                    "members of sandbox process group {} survived SIGKILL",
-                    self.pid
-                )));
+                return Err(self.survivors());
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -237,20 +284,40 @@ impl Shared {
         })
     }
 
+    fn survivors(&self) -> RuntimeError {
+        RuntimeError::TerminationFailed(format!(
+            "members of sandbox process group {} survived SIGKILL",
+            self.pid
+        ))
+    }
+
     /// Kills the remaining members while the unreaped root still reserves the
-    /// group ID. Failures show up in [`group_has_live_members`].
-    fn sweep(&self, deadline: Instant) {
+    /// group ID. Returns whether nothing was left to signal before `deadline`.
+    fn sweep(&self, deadline: Instant) -> bool {
+        let signalled = || kill_process_group(self.pid, Signal::KILL).is_ok();
         // On Linux one call suffices: `fork` restarts when a signal is pending,
         // so no child can slip past, and the zombie root makes every call
         // succeed. macOS gives no such guarantee but skips zombies, so repeat
         // until nothing is left to signal.
-        while kill_process_group(self.pid, Signal::KILL).is_ok()
-            && !cfg!(target_os = "linux")
-            && Instant::now() < deadline
-        {
-            thread::sleep(POLL_INTERVAL);
+        if cfg!(target_os = "linux") {
+            signalled();
+            return true;
         }
+        repeat_while(signalled, deadline)
     }
+}
+
+/// Calls `signalled` until it returns `false`, or gives up at `deadline` and
+/// returns `false`. Does not pause between calls: children of a fork bomb that
+/// missed one signal would use the time to fork again.
+fn repeat_while(mut signalled: impl FnMut() -> bool, deadline: Instant) -> bool {
+    while signalled() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
 }
 
 /// Checks for survivors after the root was reaped. Sends only signal `0`,
@@ -384,6 +451,102 @@ mod tests {
         assert!(!group_has_live_members(root.shared.pid));
         root.kill().unwrap();
         assert_eq!(root.wait().await.unwrap(), exit);
+    }
+
+    /// Lines that `ps` prints when asked only for `column` and that equal `value`.
+    fn count_processes(args: &[&str], column: &str, value: u32) -> usize {
+        let output = Command::new("ps")
+            .args(args)
+            .args(["-o", &format!("{column}=")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.trim().parse() == Ok(value))
+            .count()
+    }
+
+    /// Fork bomb that keeps its process group full, so members that miss a
+    /// signal have forked again by the time of the next one.
+    ///
+    /// It can raise the user's process count by about 100 at most, and does not
+    /// start if that limit cannot be set. Every process exits after 10 seconds.
+    fn fork_bomb() -> Command {
+        // The limit counts threads on Linux. `dash` has no `ulimit -u`.
+        let all = if cfg!(target_os = "linux") {
+            "-eL"
+        } else {
+            "-A"
+        };
+        let user = rustix::process::getuid().as_raw();
+        let limit = count_processes(&[all], "ruid", user) + 100;
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", r#"ulimit -u "$1" && exec perl -e "$2""#, "bash"])
+            .arg(limit.to_string())
+            .arg("$SIG{CHLD} = 'IGNORE'; my $end = time + 10; while (time < $end) { fork }")
+            .stdin(Stdio::null())
+            .process_group(0);
+        command
+    }
+
+    /// Whether a pause lets a fork bomb survive is a matter of luck, so check
+    /// for the pause itself. The shortest gap does not depend on machine load.
+    #[test]
+    fn kills_are_repeated_without_a_pause() {
+        let mut calls = Vec::new();
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(repeat_while(
+            || {
+                calls.push(Instant::now());
+                calls.len() < 200
+            },
+            far
+        ));
+        let shortest = calls.windows(2).map(|pair| pair[1] - pair[0]).min();
+        assert!(shortest.unwrap() < POLL_INTERVAL / 4, "{shortest:?}");
+
+        assert!(!repeat_while(|| true, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn fork_bomb_is_gone_after_a_kill_whatever_the_deadline() {
+        if rustix::process::getuid().is_root() {
+            eprintln!("skipped: root is exempt from the process limit");
+            return;
+        }
+        for deadline in [GROUP_EXIT_DEADLINE, Duration::ZERO].repeat(5) {
+            let root = RootProcess::spawn_with_deadline(&mut fork_bomb(), deadline).unwrap();
+            let pid = root.shared.pid;
+            let started = Instant::now();
+            while count_processes(&["-A"], "pgid", root.pid()) < 30 {
+                assert!(started.elapsed() < Duration::from_secs(4), "no fork bomb");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            if deadline.is_zero() {
+                // Leaves the whole group to the reaper, which then gets a single
+                // attempt before its deadline.
+                kill_process(pid, Signal::KILL).unwrap();
+            } else {
+                root.kill().unwrap();
+            }
+            let exit = root.wait().await;
+            if exit.is_err() {
+                // The reaper keeps going. It has to win before the bomb expires.
+                let end = Instant::now() + Duration::from_secs(4);
+                while group_has_live_members(pid) && Instant::now() < end {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            assert!(
+                !group_has_live_members(pid),
+                "deadline {deadline:?}: group {pid} has members after {exit:?}"
+            );
+            // A late reap must not replace the published result.
+            assert_eq!(root.wait().await, exit);
+        }
     }
 
     /// Covers the moment when the root is exiting but cannot be waited for yet.
